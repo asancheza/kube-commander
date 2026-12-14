@@ -1,0 +1,209 @@
+# Kube Commander architecture
+
+Kube Commander is a Rust application with two interfaces: a Ratatui TUI and a local Axum web interface. Both share Kubernetes models, queries, and operations. It is not a controller and does not install components in clusters.
+
+For an English code walkthrough, including example request flows and extension points, see [CODE_GUIDE.md](CODE_GUIDE.md).
+
+## Project layout
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | CLI, configuration, interface selection, and terminal loop |
+| `src/app.rs` | TUI state and navigation, requests, cancellation, and results |
+| `src/ui.rs` | Ratatui rendering: cards, tables, inspector, charts, and modals |
+| `src/inspector.rs` | Readable resource descriptions derived from the loaded JSON |
+| `src/components.rs` | Evidence-based component hints derived from scanned pods |
+| `src/argo.rs` | Argo resource normalization, discovery/source states, and synthetic fixtures |
+| `src/quota.rs` | Limit validation, quota review, and structured TUI editing |
+| `src/ssh.rs` | Local context-specific routes and SSH/Teleport command plans |
+| `src/ssh_terminal.rs` | Local/SSH PTYs, private local kubeconfig overlays, bounded I/O, emulation, and cleanup |
+| `src/backend.rs` | Worker, kubectl execution, pagination, limits, and mutations |
+| `src/clipboard.rs` | Text copying in a worker independent of Kubernetes I/O |
+| `src/model.rs` | Normalized resources, states, identities, and demo data |
+| `src/metrics.rs` | Availability, Kubernetes quantities, summaries, and aggregations |
+| `src/prometheus.rs` | Provider configuration, PromQL, and historical queries |
+| `src/web.rs` | Localhost server, HTTP validation, and API adaptation |
+| `web/` | HTML, CSS, and JavaScript without frameworks or external dependencies |
+
+```mermaid
+flowchart LR
+    CLI[CLI / kubeconfig] --> TUI[Ratatui / App]
+    CLI --> WEB[Axum / local web]
+    TUI --> WORKER[Dedicated worker]
+    WORKER --> BACKEND[Shared backend]
+    WEB --> BACKEND
+    BACKEND --> KUBECTL[kubectl / credential plugins]
+    KUBECTL --> API[Kubernetes API]
+    API --> METRICS[Metrics Server]
+    BACKEND --> PROM[Prometheus HTTP API]
+    WORKER -->|results and partial snapshots| TUI
+    WEB -->|JSON| BROWSER[Browser]
+```
+
+Grafana integration is a link to the configured dashboard, not an additional API or an iframe.
+
+## Cluster connection and identity
+
+Startup enumerates kubeconfig contexts. If `--context` was not provided, the interface requires choosing one before querying Kubernetes. The kubeconfig's `current-context` is not modified.
+
+Each request carries a `Target`: an explicit context and an optional namespace. `kubectl` resolves credentials, including `exec` plugins; Rust does not implement Kubernetes authentication itself. Therefore, `kubectl` and those plugins must be available on the machine.
+
+Commands are built as `std::process::Command` arguments without shell interpolation. Context and kubeconfig options are placed after the command to maintain compatibility with the plugin dispatcher.
+
+## TUI: work outside the rendering thread
+
+The main thread handles keys, polls results without blocking, and redraws approximately every 100 ms when there is no input. Kubernetes I/O runs in a dedicated worker with a request queue.
+
+Communication is split across:
+
+1. An `mpsc` queue sends `Request` to the worker, and another returns the final `Reply`.
+2. A `watch` channel publishes the current query, including the resource count accumulated during pagination.
+3. Another `watch` channel publishes the latest partial Overview snapshot. Old snapshots are not queued, and the snapshot is not cloned on every frame.
+4. An `mpsc` channel delivers resource pages to the TUI table.
+
+### Incremental Overview
+
+The TUI does not wait for all sources to finish before displaying results. Panels distinguish these states:
+
+| State | Meaning |
+|---|---|
+| `Loading` | Query pending or in progress; not displayed as zero or as an error |
+| `Partial` | Counts from pages already received; shown as partial, not as totals |
+| `Available` | Real data is available |
+| `Unavailable` | Explicit error, such as RBAC, timeout, or a missing source |
+
+The backend publishes a snapshot after each source, in this order:
+
+1. Node inventory and health.
+2. Node metrics and CPU/RAM capacity.
+3. Pod summary.
+4. Deployment summary.
+5. Warning events.
+6. Pod metrics.
+
+Reads are sequential; the improvement is publishing results per source, not launching all queries simultaneously. Nodes and CPU/RAM are prioritized so large workload lists do not hide basic information.
+
+The progress counter reports **sources that have finished**, including those that finished with an error. It does not estimate the percentage of resources downloaded or the remaining time. Animation continues between network updates.
+
+TUI resource lists publish each page's rows through an `mpsc` channel; the table and inspector can display them while the download continues. Node, pod, and deployment summaries accumulate each page and publish `Partial` counts. None is presented as a complete inventory until its final page arrives. Subsequent errors do not turn a partial table into a complete list. CPU/RAM totals require exact coverage of the node inventory.
+
+Warnings are grouped by reason and namespace using the 20 most recent events in the sample. A group's counter counts records in that sample, not historical occurrences across the cluster.
+
+Component hints are derived from the same pod pages, not an additional source/query. Known names, selected labels, image basenames, and namespaces observed on pods produce bounded evidence. Namespace-only hints are weaker than workload signals. Partial/failing pod scans remain partial/unavailable, and namespace filtering limits detection; this is not an authoritative installation or health inventory.
+
+### View cache
+
+The TUI keeps up to four complete inactive resource lists in memory. Each entry belongs to the exact combination of context, namespace, and resource type; it includes rows, filter, selection, and update timestamp. Switching views moves this data without cloning it to maintain a second active list. The oldest entries are discarded when the limit is reached.
+
+Returning to a view restores its snapshot immediately. Its timestamp determines when a refresh is due according to `--refresh-seconds`; `r` forces a query. An existing complete list stays visible during refresh, marked as cached, and is replaced when the refresh finishes. Initial loads are displayed page by page. Incomplete lists do not enter the cache. Overview and Metrics also reuse their latest snapshot for the active scope.
+
+The cache is TUI-only, is not persistent, and is invalidated when mutations begin. Namespace/context changes discard telemetry snapshots to avoid displaying metrics from one scope under another scope's name.
+
+### Clipboard and prepared commands
+
+The clipboard worker is created only when copying. It uses `arboard` for text, without image support or clipboard reads. It keeps its clipboard owner alive for X11 and reports results or errors to the TUI loop.
+
+The `:` menu generates Describe, YAML, Watch, and, where applicable, Top or Logs templates. Templates pin the context, resource namespace, and explicit kubeconfig. Each argument is escaped as a POSIX shell word, including quotes in context names and spaces in paths.
+
+Selecting a template and pressing Enter **only copies text**. It does not pass through `Backend::execute`, start kubectl, or evaluate a shell. Execution remains an explicit user action in another terminal or in the embedded local console.
+
+### Readable resource inspector
+
+The right-hand pane uses `inspector::describe` to turn the selected resource's existing JSON into labeled sections rather than displaying a raw document by default. Node descriptions include scheduling, system information, capacity, and taints; pod descriptions include placement and individual containers; deployment descriptions include rollout counters and template containers; namespace descriptions include phase and finalizers. Conditions and labels are shown separately.
+
+Container statuses are matched by name, including init and ephemeral containers. Missing status values are explicitly marked as not reported, not replaced with zero. The renderer highlights waiting/failed containers and unhealthy conditions. Descriptions do not require extra kubectl calls or an external AI service. `v` toggles raw JSON in the same pane and resets its scroll position; `F3` still opens the complete JSON. This presentation is TUI-only.
+
+TUI JSON rendering adds syntax colors, logical line numbers, and indentation guides while preserving the original JSON. ResourceQuota descriptions separate configured hard limits from observed usage and enforced limits.
+
+### Cancellation
+
+`Esc` marks a read as cancelled. The backend checks that flag before new queries and while waiting for processes. On Unix, the local `kubectl` process group is terminated, including plugins that inherited its pipes.
+
+Panels already received remain available. Pending panels move to an explicit cancelled state; they are not presented as successfully loaded. An in-flight Prometheus HTTP query finishes according to its timeout, up to 8 s. This shortcut does not cancel mutations.
+
+Navigation shortcuts during a read are not discarded: they retain the latest requested key, cancel the previous query, and apply that navigation once the worker confirms completion. A mutation is never replayed this way.
+
+### Interactive node SSH
+
+The application loads a local context-to-route mapping from `$XDG_CONFIG_HOME/kube-commander/ssh.json`, or `~/.config/kube-commander/ssh.json` when XDG is unset. `--ssh-config` overrides that path. An absent default file leaves SSH unconfigured; unreadable, malformed, or oversized files produce explicit errors. Files are limited to 64 KiB, and unknown fields and invalid users/bastions are rejected. User fields may be omitted to retain SSH's normal login defaults. There are no built-in corporate hosts, credentials, region mappings, or automatic context fallbacks.
+
+Pressing `s` in Nodes sends an internal-only `SshNode` read to the existing worker. The backend re-reads the node with the pinned context and checks its UID against the selected snapshot before returning fresh metadata and addresses. This request is excluded from HTTP deserialization; the web interface cannot start SSH sessions.
+
+The application selects a valid fresh `InternalIP`, preferring IPv4, and builds an immutable command plan. It does not substitute external IPs. The verified response queues the session immediately, with no typed-name confirmation. Reads and connections are separate operations, not an atomic guarantee against address changes.
+
+OpenSSH bastions use `-J` (ProxyJump). Teleport routes use `tsh ssh -t` and a POSIX-quoted remote SSH command; agent forwarding requires explicit opt-in and is disabled on the inner hop. Local execution uses `Command` argument vectors, not a local shell. Node IPs are parsed as `IpAddr`, and the configuration cannot provide arbitrary commands or executable paths.
+
+The client runs in a separate PTY using `portable-pty`, while the application's terminal remains in raw mode and its alternate screen. Bounded input/output channels isolate PTY I/O from the UI loop. `vt100` interprets output; Ratatui draws the resulting cells, ANSI colors, attributes, and cursor inside the lower terminal dock. Remote escape sequences are not written directly to the host terminal, and there is no remote clipboard bridge. The PTY and emulator resize with the available panel.
+
+While the terminal is focused, keys are handled before resource shortcuts: `Ctrl+C` reaches the remote terminal, Esc remains available to terminal editors, and `Ctrl+]` closes the tab. `F7` returns to resources without disconnecting; `Ctrl+PgUp/PgDn` selects another terminal tab. Successful exits close automatically; nonzero exits preserve terminal output and exit status until dismissed. Automatic Kubernetes refresh pauses while terminal input has focus. Closing a running session stops its managed child and foreground process groups on Unix, closes the I/O channels, joins workers, and reaps the child.
+
+SSH uses the installed clients and existing credentials rather than embedding an SSH protocol implementation. Host-key and authentication prompts are rendered in the panel; it does not automatically accept host keys or edit SSH configuration. The application invalidates cached views after the session; shell commands themselves are outside the Kubernetes mutation confirmations. Demo mode rejects SSH.
+
+### Tabbed local shells
+
+Local and SSH sessions share the PTY engine and an eight-tab limit. `F7` opens the first local shell or toggles resource/terminal focus; `F8` adds a local tab. The internal-only `LocalShell` request retrieves the selected context metadata with `kubectl config view --minify`, without `--raw` or a cluster API query. HTTP deserialization excludes this request.
+
+The local session creates a private temporary kubeconfig overlay containing the initial current-context, cluster/user references, and namespace. The child's `KUBECONFIG` merges this overlay before the original explicit kubeconfig, existing KUBECONFIG paths, or default home configuration. Original files and credential data are not copied or rewritten. All-namespaces listing scope maps to `default` for the shell. The temporary file lives with the session and is removed when it is dropped.
+
+Each tab starts `$SHELL -i` (fallback `/bin/sh`) with initial context/namespace labels and environment variables. Later resource navigation does not retarget an existing tab. Shell startup files, explicit flags, and commands can override that initial state: the labels are not a live authority or sandbox. Commands have the user's full local permissions and bypass built-in confirmations.
+
+The worker continues to be polled while terminals are open. All PTYs are resized to the dock dimensions. On Unix, nonblocking I/O lets workers stop even when another process retains a PTY endpoint; output is drained during managed-child shutdown. Deliberately detached/background jobs are not a managed job service and may outlive a launching shell. Returning to resources or closing a tab invalidates snapshots. Demo mode rejects local shells.
+
+## Kubernetes queries and pagination
+
+Lists use Kubernetes REST paths through `kubectl get --raw`, with `limit` and the opaque `metadata.continue` token. Tokens are encoded as URL parameters; namespace paths are not constructed without validating the namespace.
+
+Each page starts with a limit of 100 objects. If its output exceeds 4 MiB, the request is retried with a smaller page size, down to one object. The complete result is limited to 128 MiB and 100,000 objects. Repeated tokens are checked, and `metadata.managedFields` is removed because it is not needed for routine inspection.
+
+Stdout and stderr are consumed on separate threads to avoid blocking pipes. Output limits, timeouts, and process errors are explicit. Metrics Server responses do not use this pagination: an oversized response is shown as unavailable.
+
+## Live metrics and history
+
+Metrics Server provides recent CPU usage and memory working set. Kubernetes quantities are converted from DecimalSI/BinarySI units and exponential notation. Pod CPU sums its containers; namespace aggregations include only reported pods.
+
+Nodes are always measured cluster-wide. Namespace scope limits workloads, events, and pod samples, not cluster capacity.
+
+Prometheus is an independent HTTP source. `--prometheus-context` associates the endpoint with an explicit context; switching contexts does not relabel its data. The optional `--prometheus-cluster` filter restricts the `cluster` label. Aggregated node-exporter queries use `query_range` over 1 h, 6 h, or 24 h windows. Empty series, errors, and gaps are not converted to zeros.
+
+TLS is verified, and redirects are not followed. The Prometheus token is read from the environment and is never returned to the browser or added to the Grafana link.
+
+## Local web interface
+
+Axum serves the `web/` assets embedded in the binary. The browser sends requests to `/api/command`; blocking work runs outside the async runtime through `spawn_blocking`. A semaphore admits only one backend operation at a time; a second request receives a busy error.
+
+The web API returns each command's complete response. **The per-panel incremental loading and `Esc` read cancellation described above are TUI-only**; the web interface does not currently expose an SSE/WebSocket stream of those snapshots.
+
+The server listens only on `127.0.0.1`, checks `Host` and `Origin`, and requires a random per-process token for the API. It does not enable CORS. CSP and local assets avoid external dependencies; Kubernetes text is inserted using `textContent`, not as HTML.
+
+This does not authenticate different users on the machine. It must not be exposed through a proxy or tunnel or deployed as a shared dashboard.
+
+## Mutations and safety boundaries
+
+An operation requires typing the resource's exact identity. The context is pinned, and the namespace comes from the selected object. Before execution, the object is read again and its UID is compared. This check is not atomic with the mutation: a race window remains.
+
+Drain respects PodDisruptionBudgets and does not use `--force`, `--delete-emptydir-data`, or `--disable-eviction`. A failure may leave the node cordoned after evicting some of its pods. There is no automatic rollback. Rollout restart confirms that Kubernetes accepted the request, not that the rollout has finished.
+
+Quota updates validate a bounded map of nonnegative quantity strings, re-read the object in its actual namespace, verify UID, and reject concurrent changes to the original spec. A fresh resourceVersion and UID are tested atomically in the JSON Patch that changes only `spec.hard`; server dry-run precedes the real patch, with no force/retry fallback. Status-only changes before the fresh read do not invalidate the editor snapshot. Usage, scopes, and scope selectors are preserved. Both frontends require the exact namespace/name confirmation.
+
+The application uses existing permissions: it does not grant RBAC permissions or elevate privileges. Utility boxes as a separate workflow and Argo mutation actions are not part of this implementation. SSH bastions are configured explicitly as described above.
+
+## Read-only Argo inventory
+
+The eighth tab combines Applications, ApplicationSets, and Workflows using `Kind::Argo`. Only opening/refreshing that view invokes API discovery in the selected context: `/apis` identifies the group, and `/apis/argoproj.io/v1alpha1` identifies served resource types. Each served type uses the existing bounded pagination engine with its custom API prefix and the selected namespace scope.
+
+`argo::Inventory` carries rows and independent source states: available with a count, not served, or unavailable with an error and received-row count. The TUI starts with loading sources and consumes normalized resource pages immediately, updating per-source partial counts. Discovery errors fail explicitly rather than becoming absence. Per-type failures preserve both earlier pages of that collection and other successful collections, marking the inventory partial; failed collections do not produce successful zero counts. Refreshes can retain the previous cached snapshot until replacement, as for other resources. Argo inventories bypass the ordinary inactive resource cache so discovery labels are not restored independently of their rows.
+
+Application sync and health remain separate reported statuses. ApplicationSets use controller conditions without claiming application sync. Workflows expose phase and readable timing/template/step details. The combined table supports filtering by type and status, JSON inspection, and copy-only commands qualified with each object's real resource type. No Argo mutations are exposed.
+
+## Demo and testing
+
+`--demo` uses synthetic resources and historical data and rejects all mutations. It does not require a kubeconfig, kubectl, or cluster access. The README GIFs are recorded using this mode.
+
+Tests use fake executables, an in-memory terminal backend, Axum requests, and local HTTP servers for Prometheus. They cover command arguments, identity/UID checks, limits, pagination, cancellation, metric formats, and navigation without modifying clusters.
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+node --check web/app.js
+```

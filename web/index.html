@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="kube-token" content="__KUBE_TOKEN__">
+  <title>Kube Commander</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/"><span class="brand-icon">⎈</span><span>KUBE<span class="brand-light">COMMANDER</span></span></a>
+    <div class="workspace-label">YOUR WORKSPACE <span class="live-dot"></span></div>
+    <label class="field-label" for="context">CONTEXT <kbd>C</kbd></label>
+    <select id="context" aria-label="Kubernetes context"><option>Connecting…</option></select>
+    <label class="field-label" for="namespace">NAMESPACE <kbd>N</kbd></label>
+    <div class="namespace-control"><input id="namespace" placeholder="* All namespaces" list="namespace-options" aria-label="Namespace; blank for all"><button id="apply-namespace" title="Apply namespace" aria-label="Apply namespace">↵</button></div>
+    <datalist id="namespace-options"></datalist>
+    <button id="load-namespaces" class="text-button">Load namespace suggestions</button>
+    <div class="workspace-label resources-label">RESOURCES</div>
+    <nav aria-label="Resource types">
+      <button class="nav-item active" data-kind="overview"><span>◉ &nbsp; Overview</span><kbd>1</kbd></button>
+      <button class="nav-item" data-kind="nodes"><span>◈ &nbsp; Nodes</span><kbd>2</kbd></button>
+      <button class="nav-item" data-kind="pods"><span>▣ &nbsp; Pods</span><kbd>3</kbd></button>
+      <button class="nav-item" data-kind="deployments"><span>⧉ &nbsp; Deployments</span><kbd>4</kbd></button>
+      <button class="nav-item" data-kind="namespaces"><span>▤ &nbsp; Namespaces</span><kbd>5</kbd></button>
+      <button class="nav-item" data-kind="metrics"><span>⌁ &nbsp; Metrics</span><kbd>6</kbd></button>
+      <button class="nav-item" data-kind="resourcequotas"><span>▤ &nbsp; Resource quotas</span><kbd>7</kbd></button>
+      <button class="nav-item" data-kind="argo"><span>⧉ &nbsp; Argo</span><kbd>8</kbd></button>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="local-note"><span class="live-dot"></span> Local connection only</div>
+      <p>Your kubeconfig. Your credentials.<br>Optional Prometheus / Grafana.</p>
+      <button id="help" class="help-button">⌨ &nbsp; Keyboard shortcuts <kbd>?</kbd></button>
+      <div class="version">KUBE COMMANDER / 0.1</div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <div class="breadcrumb">Workspace <span>/</span> <span id="breadcrumb-kind">Nodes</span></div>
+      <div class="header-right"><span id="mode" class="mode">CONNECTING</span><span class="avatar">KC</span></div>
+    </header>
+    <section class="page">
+      <div class="page-heading"><div><div class="eyebrow">CLUSTER EXPLORER</div><h1 id="page-title">Nodes<span class="title-dot">.</span></h1><p id="subtitle">Infrastructure at your fingertips.</p></div><button id="refresh" class="button secondary">↻ &nbsp; Refresh <kbd>R</kbd></button></div>
+      <div class="stats" id="resource-stats">
+        <div class="stat"><span class="stat-label">RESOURCES IN VIEW</span><div><strong id="stat-total">—</strong><span class="stat-icon">◈</span></div><small id="stat-scope">Current context</small></div>
+        <div class="stat"><span class="stat-label">HEALTHY</span><div><strong id="stat-healthy" class="green">—</strong><span class="stat-icon green">↗</span></div><small>Based on latest resource status</small></div>
+        <div class="stat"><span class="stat-label">NEEDS ATTENTION</span><div><strong id="stat-attention" class="amber">—</strong><span class="stat-icon amber">◷</span></div><small>Review before taking action</small></div>
+      </div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <section id="argo-sources" class="notice" aria-label="Argo API discovery" hidden></section>
+      <section id="telemetry" aria-label="Cluster overview and metrics" hidden>
+        <div id="overview-view"></div>
+        <div id="metrics-view" hidden>
+          <div class="metrics-controls">
+            <div class="source-label">METRICS SERVER <span>Latest reported samples</span></div>
+            <label>Group <select id="metrics-group"><option value="nodes">Nodes</option><option value="namespaces">Namespaces (reported pods)</option><option value="pods">Pods</option></select></label>
+            <label>Sort <select id="metrics-sort"><option value="cpu_cores">CPU</option><option value="memory_bytes">Memory</option></select></label>
+            <input id="metrics-filter" type="search" placeholder="Filter metric resources…" aria-label="Filter metric resources">
+          </div>
+          <div id="live-metrics"></div>
+          <div class="metrics-controls history-heading">
+            <div><h2>Cluster history</h2><p class="muted">Prometheus / node-exporter · cluster-wide, independent of namespace</p></div>
+            <label>Range <select id="history-range"><option value="1h">Last hour</option><option value="6h">Last 6 hours</option><option value="24h">Last 24 hours</option></select></label>
+            <a id="grafana-link" class="button secondary" target="_blank" rel="noopener noreferrer" hidden>Open Grafana ↗</a>
+          </div>
+          <div id="history-charts" class="history-charts"></div>
+        </div>
+      </section>
+      <div class="explorer" id="resource-explorer">
+        <section class="resource-panel" aria-label="Resources">
+          <div class="panel-toolbar"><div class="panel-title">Resources <span id="resource-count">0</span></div><div class="search"><span>⌕</span><input id="filter" type="search" placeholder="Filter resources…" aria-label="Filter resources"><kbd>/</kbd></div></div>
+          <div class="table-wrap"><table><thead><tr><th>NAME / NAMESPACE</th><th>STATUS</th><th>DETAILS</th></tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty">Connecting to your workspace…</div></div>
+          <div class="panel-footer"><span id="shown-count">0 resources</span><span>↑ ↓ navigate <span class="footer-divider">/</span> Enter inspect</span></div>
+        </section>
+        <section class="inspector" aria-label="Resource inspector">
+          <div class="inspector-heading"><span>INSPECTOR</span><span class="inspector-icon">⌘</span></div>
+          <div id="inspector-empty" class="inspector-empty"><span>◎</span><h3>A closer look</h3><p>Select a resource to view its<br>configuration and quick actions.</p></div>
+          <div id="inspector-content" hidden>
+            <div class="resource-type" id="detail-kind"></div>
+            <h2 id="detail-name"></h2>
+            <div id="detail-status"></div>
+            <dl class="resource-meta"><dt>Namespace</dt><dd id="detail-namespace"></dd><dt>Context</dt><dd id="detail-context"></dd><dt>Summary</dt><dd id="detail-summary"></dd></dl>
+            <div class="section-label">QUICK ACTIONS</div>
+            <div id="actions" class="actions"></div>
+            <div class="safety-note">◇ Changes require an exact resource confirmation.</div>
+            <div class="configuration-heading"><span>CONFIGURATION</span><button id="full-details" class="text-button">Expand ↗</button></div>
+            <pre id="detail-json" tabindex="0"></pre>
+          </div>
+        </section>
+      </div>
+      <footer class="statusbar"><span><span id="status-dot" class="live-dot"></span><span id="status">Starting…</span></span><span>kubectl backend <span class="footer-divider">/</span> <span id="updated">Not refreshed yet</span></span></footer>
+    </section>
+  </main>
+  <dialog id="context-dialog" aria-labelledby="context-dialog-title">
+    <div class="dialog-eyebrow">CHOOSE YOUR CLUSTER</div>
+    <h2 id="context-dialog-title">Select a context</h2>
+    <p>No cluster has been contacted. Choose a kubeconfig context to connect.</p>
+    <input id="context-search" type="search" placeholder="Search contexts…" aria-label="Search kubeconfig contexts">
+    <select id="initial-context" size="8" aria-label="Initial Kubernetes context"></select>
+    <div class="dialog-buttons"><button id="connect-context" class="button secondary" disabled>Connect to selected context</button></div>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="dialog-eyebrow">CLUSTER CHANGE</div><h2 id="confirm-title"></h2><p id="confirm-explanation" class="multiline"></p>
+    <div class="confirmation-target"><span>CONTEXT</span><strong id="confirm-context"></strong><span>RESOURCE</span><strong id="confirm-resource"></strong></div>
+    <label for="confirm-input">Type <strong id="confirm-expected"></strong> to confirm</label><input id="confirm-input" autocomplete="off" spellcheck="false">
+    <div class="dialog-buttons"><button id="cancel-action" class="button secondary">Cancel</button><button id="confirm-action" class="button danger" disabled>Confirm change</button></div>
+  </dialog>
+  <dialog id="quota-dialog" aria-labelledby="quota-title">
+    <h2 id="quota-title">Edit namespace quota</h2>
+    <p id="quota-target"></p>
+    <p>Only hard limits are editable. Consumption is read-only. GitOps may revert direct edits; prefer updating its source in Git. Lower limits do not evict existing pods, but may block new admissions.</p>
+    <div class="metric-table-wrap"><table><thead><tr><th>Resource</th><th>Hard limit</th><th>Used (read-only)</th><th></th></tr></thead><tbody id="quota-entries"></tbody></table></div>
+    <p id="quota-error" class="metric-error" role="alert"></p>
+    <div class="dialog-buttons"><button id="quota-add" class="button secondary">Add limit</button><button id="quota-cancel" class="button secondary">Cancel</button><button id="quota-review" class="button danger">Review changes</button></div>
+  </dialog>
+  <dialog id="text-dialog" aria-labelledby="text-title"><div class="text-dialog-heading"><h2 id="text-title"></h2><button id="close-text" class="button secondary" aria-label="Close dialog">Close · Esc</button></div><pre id="text-body" tabindex="0"></pre></dialog>
+</body>
+</html>
