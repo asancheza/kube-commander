@@ -6,6 +6,10 @@ A Kubernetes explorer written in Rust: a two-pane TUI inspired by Midnight Comma
 
 Actual recordings of `--demo` mode using synthetic data. They do not connect to clusters or perform mutations.
 
+**Web: overview, resource inspection, Argo sync filtering, and live and historical metrics**
+
+![Web: cluster overview, node and pod inspection, JSON, Argo status filtering, and metrics](docs/media/web-demo.gif)
+
 **Overview, node selection, inspector, JSON, and prepared commands**
 
 ![TUI: Overview, nodes, inspector, and kubectl command previews without execution](docs/media/tui-navigation.gif)
