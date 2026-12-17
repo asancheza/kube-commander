@@ -14,9 +14,61 @@ pub enum View {
     Overview,
     Resources,
     Metrics,
+    Repos,
 }
 
 pub enum Modal {
+    Themes {
+        selected: usize,
+        original: crate::theme::Theme,
+    },
+    SshConnect {
+        context: String,
+        resource: Option<Box<Resource>>,
+        manual: bool,
+        input: String,
+        error: String,
+    },
+    Links {
+        items: Vec<crate::links::Entry>,
+        tab: crate::links::Tab,
+        query: String,
+        selected: usize,
+        notice: String,
+    },
+    SshCommand {
+        context: String,
+        resource: Box<Resource>,
+        input: String,
+        error: String,
+    },
+    RepoForm(crate::repos::Form),
+    Session {
+        editor: crate::sessions::Editor,
+    },
+    Sessions {
+        selected: usize,
+    },
+    Types {
+        items: Vec<crate::custom::Type>,
+        selected: usize,
+        query: String,
+        loading: bool,
+        error: String,
+    },
+    ChangeInput {
+        resource: Box<Resource>,
+        scale: bool,
+        input: String,
+        error: String,
+    },
+    ChangeConfirm {
+        resource: Box<Resource>,
+        change: crate::operations::Change,
+        review: String,
+        input: String,
+        scroll: u16,
+    },
     QuotaEdit {
         resource: Box<Resource>,
         editor: crate::quota::Editor,
@@ -46,13 +98,34 @@ pub enum Modal {
         scroll: u16,
     },
     Actions {
-        items: Vec<(String, Option<Action>)>,
+        items: Vec<(String, QuickAction)>,
         selected: usize,
     },
     Commands {
         items: Vec<(String, String)>,
         selected: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum QuickAction {
+    Utility,
+    SshCommand,
+    RepoAction(crate::repos::Action),
+    NetworkFilter(crate::network::Filter),
+    Mutate(Action),
+    Ssh,
+    Logs,
+    Exec,
+    Forward,
+    Quota,
+    Namespace,
+    Json,
+    Browse,
+    Scale,
+    Suspend(bool),
+    Trigger,
+    Delete(crate::operations::DeleteKind),
 }
 
 pub struct ClipboardNotice {
@@ -62,6 +135,15 @@ pub struct ClipboardNotice {
 }
 
 pub struct App {
+    pub theme: crate::theme::Theme,
+    pub command_log: crate::command_log::Log,
+    pub show_command_log: bool,
+    pub links_config: crate::links::Config,
+    browser: Option<crate::links::BrowserWorker>,
+    opening_link: bool,
+    pub repos: crate::repos::Browser,
+    pub repo_details: String,
+    pub pending_editor: Option<std::path::PathBuf>,
     pub ssh_config: crate::ssh::Config,
     pub pending_ssh: Option<crate::ssh::Plan>,
     pub terminals: Vec<crate::ssh_terminal::Session>,
@@ -69,7 +151,10 @@ pub struct App {
     pub terminal_focused: bool,
     local_shell_target: Option<Target>,
     pending_local: Option<(Target, serde_json::Value)>,
-    ssh_route: Option<(String, crate::ssh::Route)>,
+    pending_session: Option<crate::sessions::Plan>,
+    pending_type: Option<crate::custom::Type>,
+    discovered_types: Option<(String, Vec<crate::custom::Type>)>,
+    ssh_route: Option<(String, crate::ssh::Route, Option<String>)>,
     pub target: Target,
     pub contexts: Vec<String>,
     pub kind: Kind,
@@ -77,6 +162,8 @@ pub struct App {
     pub overview: Option<Box<Overview>>,
     pub metrics: Option<Box<MetricsSnapshot>>,
     pub argo_sources: Vec<crate::argo::Source>,
+    pub network_report: String,
+    pub network_filter: crate::network::Filter,
     pub history_range: HistoryRange,
     pub metric_group: usize,
     pub metric_chart: usize,
@@ -106,6 +193,9 @@ pub struct App {
     pub details_scroll: u16,
     pub inspector_focused: bool,
     pub inspector_raw: bool,
+    pub inspector_relations: bool,
+    pub relations: Option<(String, String, String)>,
+    pub custom_type: crate::custom::Type,
     pub should_quit: bool,
     pub tick: usize,
     pub kubeconfig: Option<std::path::PathBuf>,
@@ -126,7 +216,17 @@ struct CachedResources {
 
 impl App {
     pub fn new(worker: Option<Worker>, demo: bool, namespace: Option<String>) -> Self {
+        let command_log = worker
+            .as_ref()
+            .map(|worker| worker.command_log.clone())
+            .unwrap_or_default();
         Self {
+            theme: crate::theme::Theme::default(),
+            command_log,
+            show_command_log: false,
+            links_config: crate::links::Config::default(),
+            browser: None,
+            opening_link: false,
             ssh_config: crate::ssh::Config::default(),
             pending_ssh: None,
             terminals: vec![],
@@ -134,6 +234,9 @@ impl App {
             terminal_focused: false,
             local_shell_target: None,
             pending_local: None,
+            pending_session: None,
+            pending_type: None,
+            discovered_types: None,
             ssh_route: None,
             target: Target {
                 context: String::new(),
@@ -144,7 +247,12 @@ impl App {
             view: View::Overview,
             overview: None,
             metrics: None,
+            repos: crate::repos::Browser::new(std::path::PathBuf::from(".")),
+            repo_details: String::new(),
+            pending_editor: None,
             argo_sources: vec![],
+            network_report: String::new(),
+            network_filter: crate::network::Filter::All,
             history_range: HistoryRange::Hour,
             metric_group: 0,
             metric_chart: 0,
@@ -174,6 +282,9 @@ impl App {
             details_scroll: 0,
             inspector_focused: false,
             inspector_raw: false,
+            inspector_relations: false,
+            relations: None,
+            custom_type: Self::explorer_types().remove(0),
             should_quit: false,
             tick: 0,
             kubeconfig: None,
@@ -189,22 +300,25 @@ impl App {
     }
 
     pub fn visible(&self) -> Vec<&Resource> {
-        if self.filter.is_empty() {
+        if self.filter.is_empty() && (self.view != View::Resources || self.kind != Kind::Network) {
             return self.rows.iter().collect();
         }
         let query = self.filter.to_lowercase();
         self.rows
             .iter()
             .filter(|row| {
-                format!("{} {} {}", row.identity(), row.status, row.summary)
-                    .to_lowercase()
-                    .contains(&query)
+                (self.view != View::Resources
+                    || self.kind != Kind::Network
+                    || self.network_filter.matches(row))
+                    && format!("{} {} {}", row.identity(), row.status, row.summary)
+                        .to_lowercase()
+                        .contains(&query)
             })
             .collect()
     }
 
     pub fn current(&self) -> Option<&Resource> {
-        if self.view != View::Resources {
+        if !matches!(self.view, View::Resources | View::Repos) {
             return None;
         }
         self.visible().get(self.selected).copied()
@@ -229,7 +343,7 @@ impl App {
     fn selection_len(&self) -> usize {
         match self.view {
             View::Overview => self.warning_groups().len(),
-            View::Resources => self.visible().len(),
+            View::Resources | View::Repos => self.visible().len(),
             View::Metrics => self
                 .metrics
                 .as_ref()
@@ -258,10 +372,17 @@ impl App {
         self.request_started = Instant::now();
         self.failed = false;
         self.status = status.into();
-        if matches!(&request, Request::Fetch { .. }) {
+        if matches!(
+            &request,
+            Request::Fetch { .. } | Request::Custom { .. } | Request::Network { .. }
+        ) {
             self.refresh_selection = self.current().map(|row| row.uid.clone());
             self.preserving_rows = self.rows_loaded && !self.rows_partial;
             self.rows_partial = !self.preserving_rows;
+        }
+        if matches!(&request, Request::Network { .. }) {
+            self.network_report =
+                "No complete Network source report for the current read. Press ! for errors or r to reload.".into();
         }
         if matches!(
             &request,
@@ -280,7 +401,7 @@ impl App {
         }
         if matches!(
             &request,
-            Request::Mutate { .. } | Request::UpdateQuota { .. }
+            Request::Mutate { .. } | Request::UpdateQuota { .. } | Request::Change { .. }
         ) {
             self.resource_cache.clear();
             self.rows_loaded = false;
@@ -305,17 +426,42 @@ impl App {
     }
 
     pub fn poll(&mut self) {
+        let opened: Vec<_> = self
+            .browser
+            .as_ref()
+            .map(|worker| worker.results.try_iter().collect())
+            .unwrap_or_default();
+        for opened in opened {
+            self.opening_link = false;
+            let message = match opened.result {
+                Ok(()) => format!("Browser launch requested for {}", opened.name),
+                Err(error) => {
+                    self.warning = format!("Cannot open {}: {error:#}", opened.name);
+                    self.warning.clone()
+                }
+            };
+            self.status = message.clone();
+            if let Some(Modal::Links { notice, .. }) = &mut self.modal {
+                *notice = message;
+            }
+        }
         self.tick = self.tick.wrapping_add(1);
         let mut finished = vec![];
         for (index, session) in self.terminals.iter_mut().enumerate() {
             let done = match session.poll() {
                 Ok(done) => done,
                 Err(error) => {
+                    if let Some(span) = session.command_span.take() {
+                        span.finish(false);
+                    }
                     session.error = Some(format!("{error:#}"));
                     false
                 }
             };
-            if done {
+            if done
+                && !matches!(session.origin, crate::ssh_terminal::Origin::Kubernetes(_))
+                && !matches!(&session.origin, crate::ssh_terminal::Origin::Ssh(plan) if plan.remote_command.is_some())
+            {
                 finished.push(index);
             }
         }
@@ -392,14 +538,23 @@ impl App {
         {
             source.state = crate::argo::State::Loading { count };
         }
-        if self.preserving_rows {
+        if self.preserving_rows && !(page.kind == Kind::Network && page.first) {
             return;
         }
         if page.first {
             self.rows.clear();
+            self.preserving_rows = false;
         }
         self.rows.extend(page.rows);
         self.rows_partial = true;
+        if page.kind == Kind::Network
+            && let Some(index) = self
+                .refresh_selection
+                .as_ref()
+                .and_then(|uid| self.visible().iter().position(|row| &row.uid == uid))
+        {
+            self.selected = index;
+        }
         self.selected = self.selected.min(self.visible().len().saturating_sub(1));
     }
 
@@ -440,6 +595,10 @@ impl App {
             self.cancelling = false;
             self.failed = false;
             self.status = "Read cancelled · r retry or choose another view".into();
+            if let Some(ty) = self.pending_type.take() {
+                self.open_type(ty);
+                return;
+            }
             if let Some(key) = self.pending_navigation.take() {
                 self.key(key);
             }
@@ -467,6 +626,74 @@ impl App {
                     self.warning = reply.warnings.join("\n");
                 }
                 match reply.response {
+                    Response::RepoRows(rows, detail) => {
+                        self.complete_rows(rows, false);
+                        self.repo_details = detail;
+                        self.status = format!(
+                            "Repos · {} entries · Enter open · e editor · Space Git actions",
+                            self.rows.len()
+                        );
+                    }
+                    Response::RepoEditor(path) => self.pending_editor = Some(path),
+                    Response::Network(inventory) => {
+                        let partial = inventory.partial;
+                        self.network_report = inventory.report;
+                        self.complete_rows(inventory.rows, partial);
+                        self.failed = partial;
+                        if partial {
+                            self.warning = self.network_report.clone();
+                        }
+                        self.status = format!(
+                            "Network{} · {} resources · / filter hostname, type or namespace · o trace · i sources",
+                            if partial { " PARTIAL" } else { "" },
+                            self.rows.len()
+                        );
+                    }
+                    Response::DiscoveredTypes {
+                        context,
+                        types,
+                        error,
+                    } => {
+                        if context == self.target.context {
+                            if error.is_none() {
+                                self.discovered_types = Some((context, types));
+                            }
+                            self.failed = error.is_some();
+                            if let Some(error) = &error {
+                                self.warning = error.clone();
+                            }
+                            let catalog = self.explorer_catalog();
+                            if let Some(Modal::Types {
+                                items,
+                                loading,
+                                error: notice,
+                                selected,
+                                query,
+                            }) = &mut self.modal
+                            {
+                                *items = catalog;
+                                *loading = false;
+                                *notice = error.clone().unwrap_or_default();
+                                *selected = (*selected).min(
+                                    items
+                                        .iter()
+                                        .filter(|ty| {
+                                            ty.label()
+                                                .to_lowercase()
+                                                .contains(&query.to_lowercase())
+                                        })
+                                        .count()
+                                        .saturating_sub(1),
+                                );
+                            }
+                            self.status = if error.is_some() {
+                                "API discovery failed · built-in types remain available · ! details"
+                            } else {
+                                "API resource types discovered · search by kind, plural or group"
+                            }
+                            .into();
+                        }
+                    }
                     Response::Argo(inventory) => {
                         let partial = inventory.partial();
                         self.argo_sources = inventory.sources;
@@ -479,6 +706,28 @@ impl App {
                             self.rows.len()
                         );
                     }
+                    Response::Session(plan) => {
+                        if plan.target.context == self.target.context && self.terminals.len() < 8 {
+                            self.pending_session = Some(*plan);
+                        } else {
+                            self.terminal_failed(
+                                "Session",
+                                anyhow::anyhow!("Context changed or terminal limit reached; retry"),
+                            );
+                        }
+                    }
+                    Response::Report { title, body } => {
+                        self.modal = Some(Modal::Text {
+                            title,
+                            body,
+                            scroll: 0,
+                        });
+                        self.status = "Report loaded".into();
+                    }
+                    Response::Relations { context, uid, body } => {
+                        self.relations = Some((context, uid, body));
+                        self.status = "Relationships loaded · o reload · v describe/JSON".into();
+                    }
                     Response::LocalShell(context) => match self.local_shell_target.take() {
                         Some(target) if target == self.target => {
                             self.pending_local = Some((target, context));
@@ -490,13 +739,18 @@ impl App {
                     },
                     Response::SshNode(resource) => {
                         let result = (|| {
-                            let (context, route) =
+                            let (context, route, command) =
                                 self.ssh_route.take().context("No pending SSH route")?;
                             ensure!(
                                 context == self.target.context,
                                 "SSH context changed; retry from Nodes"
                             );
-                            crate::ssh::Plan::new(context, &resource, route)
+                            match command {
+                                Some(command) => {
+                                    crate::ssh::Plan::remote(context, &resource, route, command)
+                                }
+                                None => crate::ssh::Plan::new(context, &resource, route),
+                            }
                         })();
                         match result {
                             Ok(plan) => {
@@ -572,8 +826,137 @@ impl App {
         }
     }
 
+    pub fn open_repos(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.cache_current_resources();
+        self.view = View::Repos;
+        self.rows.clear();
+        self.rows_loaded = false;
+        self.rows_partial = false;
+        self.selected = 0;
+        self.filter.clear();
+        self.inspector_focused = false;
+        self.refresh();
+    }
+
+    fn dispatch_repo(&mut self, op: crate::repos::Op) {
+        self.dispatch(
+            Request::Repos {
+                browser: Box::new(self.repos.clone()),
+                op: Box::new(op),
+            },
+            "Reading repository...",
+        );
+    }
+
+    pub fn editor_finished(&mut self, result: Result<()>) {
+        match result {
+            Ok(()) => self.refresh(),
+            Err(error) => self.terminal_failed("External editor", error),
+        }
+    }
+
+    fn repo_form(&mut self, action: crate::repos::Action) {
+        let file = self
+            .current()
+            .and_then(|row| row.raw["relative"].as_str())
+            .map(std::path::PathBuf::from);
+        match crate::repos::Form::new(self.repos.clone(), action, file.as_deref()) {
+            Ok(form) => self.modal = Some(Modal::RepoForm(form)),
+            Err(error) => self.terminal_failed("Repository action", error),
+        }
+    }
+
+    fn repo_key(&mut self, key: KeyEvent) -> bool {
+        let operation = match key.code {
+            KeyCode::Enter => {
+                if self.busy {
+                    return true;
+                }
+                if let Some(row) = self.current().cloned() {
+                    if row.raw["directory"] == true {
+                        match self.repos.open(&row) {
+                            Ok(()) => {
+                                self.selected = 0;
+                                self.filter.clear();
+                                self.refresh();
+                            }
+                            Err(error) => self.terminal_failed("Open directory", error),
+                        }
+                    } else if let Some(relative) = row.raw["relative"].as_str() {
+                        self.dispatch_repo(crate::repos::Op::Read(relative.into()));
+                    }
+                }
+                return true;
+            }
+            KeyCode::Backspace => {
+                if !self.busy {
+                    match self.repos.up() {
+                        Ok(()) => {
+                            self.selected = 0;
+                            self.filter.clear();
+                            self.refresh();
+                        }
+                        Err(error) => self.terminal_failed("Parent directory", error),
+                    }
+                }
+                return true;
+            }
+            KeyCode::Char('e') => {
+                if !self.busy
+                    && let Some(relative) =
+                        self.current().and_then(|row| row.raw["relative"].as_str())
+                {
+                    self.dispatch_repo(crate::repos::Op::Edit(relative.into()));
+                }
+                return true;
+            }
+            KeyCode::Char('d') => Some(crate::repos::Op::Diff),
+            KeyCode::Char('i') => {
+                self.modal = Some(Modal::Text {
+                    title: "Repository status".into(),
+                    body: self.repo_details.clone(),
+                    scroll: 0,
+                });
+                return true;
+            }
+            KeyCode::Char(' ') | KeyCode::F(2) => {
+                if !self.busy {
+                    self.modal = Some(Modal::Actions {
+                        items: [
+                            crate::repos::Action::NewFile,
+                            crate::repos::Action::Stage,
+                            crate::repos::Action::Branch,
+                            crate::repos::Action::Commit,
+                            crate::repos::Action::Push,
+                            crate::repos::Action::PullRequest,
+                        ]
+                        .into_iter()
+                        .map(|action| (action.label().into(), QuickAction::RepoAction(action)))
+                        .collect(),
+                        selected: 0,
+                    });
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if !self.busy
+            && let Some(op) = operation
+        {
+            self.dispatch_repo(op);
+        }
+        true
+    }
+
     pub fn refresh(&mut self) {
         if self.busy {
+            return;
+        }
+        if self.view == View::Repos {
+            self.dispatch_repo(crate::repos::Op::Browse);
             return;
         }
         if self.target.context.is_empty() {
@@ -587,10 +970,18 @@ impl App {
                     target: self.target.clone(),
                     range: self.history_range,
                 },
+                View::Resources if self.kind == Kind::Custom => Request::Custom {
+                    target: self.target.clone(),
+                    resource_type: self.custom_type.clone(),
+                },
+                View::Resources if self.kind == Kind::Network => Request::Network {
+                    target: self.target.clone(),
+                },
                 View::Resources => Request::Fetch {
                     target: self.target.clone(),
                     kind: self.kind,
                 },
+                View::Repos => unreachable!("Repository requests do not require a context"),
             };
             self.dispatch(request, "Refreshing resources…");
         }
@@ -645,7 +1036,7 @@ impl App {
         if self.view != View::Resources
             || !self.rows_loaded
             || self.rows_partial
-            || self.kind == Kind::Argo
+            || matches!(self.kind, Kind::Argo | Kind::Custom | Kind::Network)
         {
             return;
         }
@@ -696,12 +1087,37 @@ impl App {
             View::Overview => 0,
             View::Resources if self.kind == Kind::ResourceQuotas => 6,
             View::Resources if self.kind == Kind::Argo => 7,
+            View::Resources if self.kind == Kind::Custom => 8,
+            View::Resources if self.kind == Kind::Network => 9,
             View::Resources => self.kind.index() + 1,
             View::Metrics => 5,
+            View::Repos => 10,
         }
     }
 
     fn select_tab(&mut self, index: usize) {
+        if index == 10 {
+            self.open_repos();
+            return;
+        }
+        if index == 9 {
+            self.switch_kind(Kind::Network);
+            return;
+        }
+        if index == 8 {
+            if self.view != View::Resources || self.kind != Kind::Custom {
+                self.cache_current_resources();
+                self.kind = Kind::Custom;
+                self.view = View::Resources;
+                self.rows.clear();
+                self.rows_loaded = false;
+                self.rows_partial = false;
+                self.selected = 0;
+                self.filter.clear();
+                self.open_catalog();
+            }
+            return;
+        }
         if index == 7 {
             self.switch_kind(Kind::Argo);
             return;
@@ -756,8 +1172,10 @@ impl App {
         self.rows_loaded = false;
         self.rows_partial = false;
         self.selected = 0;
-        self.filter.clear();
-        self.kind = Kind::Pods;
+        if self.kind != Kind::Network || self.view != View::Resources {
+            self.filter.clear();
+            self.kind = Kind::Pods;
+        }
         self.view = View::Resources;
         if !self.restore_resource_cache() {
             self.refresh();
@@ -789,21 +1207,127 @@ impl App {
     }
 
     fn logs(&mut self) {
-        if self.kind == Kind::Pods
-            && !self.busy
+        if !self.busy
             && let Some(resource) = self.current().cloned()
+            && matches!(resource.raw["kind"].as_str(), Some("Pod" | "Job"))
         {
-            self.dispatch(
+            let request = if resource.raw["kind"] == "Job" {
+                Request::JobLogs {
+                    target: self.target.clone(),
+                    resource,
+                }
+            } else {
                 Request::Logs {
                     target: self.target.clone(),
                     resource,
-                },
-                "Loading logs…",
-            );
+                }
+            };
+            self.dispatch(request, "Loading logs…");
         }
     }
 
     fn start_ssh(&mut self) {
+        if self.demo {
+            self.status = "DEMO · SSH disabled · no server will be contacted".into();
+            return;
+        }
+        if self.target.context.is_empty() || self.terminals.len() >= 8 || self.mutating {
+            self.terminal_failed("SSH", anyhow::anyhow!(
+                "Select a live context and wait for any mutation to finish. At most 8 terminal tabs may be open."
+            ));
+            return;
+        }
+        let resource = self.current().cloned().map(Box::new);
+        self.modal = Some(Modal::SshConnect {
+            context: self.target.context.clone(),
+            manual: resource.is_none(),
+            resource,
+            input: String::new(),
+            error: String::new(),
+        });
+    }
+
+    fn open_links(&mut self) {
+        match self.links_config.for_context(&self.target.context) {
+            Ok(mut items) => {
+                let mut notes = Vec::new();
+                if self.view == View::Resources && self.kind == Kind::Network {
+                    let (discovered, skipped) = crate::links::from_httpproxies(&self.rows);
+                    let mut urls = items
+                        .iter()
+                        .filter(|link| crate::links::Tab::Cluster.contains(link))
+                        .map(|link| link.url.clone())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    items.extend(
+                        discovered
+                            .into_iter()
+                            .filter(|link| urls.insert(link.url.clone())),
+                    );
+                    notes.push(if self.rows_partial || self.busy {
+                        "HTTPProxy links from loaded rows only (PARTIAL); reopen L after more pages arrive."
+                    } else {
+                        "HTTPProxy links from loaded Network rows; hostname configuration is not a reachability check."
+                    }.to_owned());
+                    if skipped > 0 {
+                        notes.push(format!("{skipped} HTTPProxy hosts skipped: wildcard, missing, or invalid hostname."));
+                    }
+                }
+                if let Some(url) = self
+                    .metrics
+                    .as_ref()
+                    .and_then(|metrics| metrics.history.grafana_url.as_ref())
+                    && !items
+                        .iter()
+                        .any(|link| crate::links::Tab::Cluster.contains(link) && link.url == *url)
+                {
+                    items.push(crate::links::Entry {
+                        name: "Grafana".into(),
+                        url: url.clone(),
+                        scope: "CLUSTER",
+                    });
+                }
+                self.modal = Some(Modal::Links {
+                    tab: if self.view == View::Resources && self.kind == Kind::Network {
+                        crate::links::Tab::Cluster
+                    } else {
+                        crate::links::Tab::ALL
+                            .into_iter()
+                            .find(|tab| items.iter().any(|link| tab.contains(link)))
+                            .unwrap_or(crate::links::Tab::Personal)
+                    },
+                    items,
+                    query: String::new(),
+                    selected: 0,
+                    notice: {
+                        if self.opening_link {
+                            notes.push("Browser launch in progress…".into());
+                        }
+                        notes.join(" ")
+                    },
+                });
+            }
+            Err(error) => self.terminal_failed("Links", error),
+        }
+    }
+
+    fn open_ssh_command(&mut self) {
+        if self.busy || self.demo || self.terminals.len() >= 8 || self.target.context.is_empty() {
+            self.terminal_failed("SSH command", anyhow::anyhow!(
+                "Select a live context and wait for the current request. SSH commands are disabled in demo mode. At most 8 terminal tabs may be open."
+            ));
+            return;
+        }
+        if let Some(resource) = self.current().cloned() {
+            self.modal = Some(Modal::SshCommand {
+                context: self.target.context.clone(),
+                resource: Box::new(resource),
+                input: String::new(),
+                error: String::new(),
+            });
+        }
+    }
+
+    fn start_ssh_command(&mut self, resource: Option<Resource>, command: Option<String>) {
         if self.kind != Kind::Nodes || self.view != View::Resources {
             return;
         }
@@ -827,12 +1351,12 @@ impl App {
             self.status = "DEMO · SSH disabled · no server will be contacted".into();
             return;
         }
-        let Some(resource) = self.current().cloned() else {
+        let Some(resource) = resource.or_else(|| self.current().cloned()) else {
             return;
         };
         match self.ssh_config.route(&self.target.context) {
             Ok(route) => {
-                self.ssh_route = Some((self.target.context.clone(), route));
+                self.ssh_route = Some((self.target.context.clone(), route, command));
                 self.dispatch(
                     Request::SshNode {
                         target: self.target.clone(),
@@ -869,6 +1393,226 @@ impl App {
         self.terminals.get(self.terminal_selected)
     }
 
+    fn explorer_types() -> Vec<crate::custom::Type> {
+        [
+            (
+                "apiextensions.k8s.io",
+                "v1",
+                "customresourcedefinitions",
+                "CustomResourceDefinition",
+                false,
+            ),
+            ("batch", "v1", "jobs", "Job", true),
+            ("batch", "v1", "cronjobs", "CronJob", true),
+            ("", "v1", "services", "Service", true),
+            (
+                "",
+                "v1",
+                "persistentvolumeclaims",
+                "PersistentVolumeClaim",
+                true,
+            ),
+            ("", "v1", "persistentvolumes", "PersistentVolume", false),
+            (
+                "storage.k8s.io",
+                "v1",
+                "storageclasses",
+                "StorageClass",
+                false,
+            ),
+        ]
+        .into_iter()
+        .map(
+            |(group, version, plural, kind, namespaced)| crate::custom::Type {
+                group: group.into(),
+                version: version.into(),
+                plural: plural.into(),
+                kind: kind.into(),
+                namespaced,
+            },
+        )
+        .collect()
+    }
+
+    fn open_type(&mut self, resource_type: crate::custom::Type) {
+        if self.busy {
+            if !self.mutating {
+                self.pending_type = Some(resource_type);
+                if let Some(worker) = &self.worker {
+                    worker.cancel_read();
+                }
+                self.cancelling = true;
+                self.status = "Opening selected resource type · cancelling discovery…".into();
+            }
+            return;
+        }
+        self.cache_current_resources();
+        self.custom_type = resource_type;
+        self.kind = Kind::Custom;
+        self.view = View::Resources;
+        self.rows.clear();
+        self.rows_loaded = false;
+        self.rows_partial = false;
+        self.selected = 0;
+        self.filter.clear();
+        self.details_scroll = 0;
+        self.refresh();
+    }
+
+    fn explorer_catalog(&self) -> Vec<crate::custom::Type> {
+        let mut items = Self::explorer_types();
+        if let Some((context, types)) = &self.discovered_types
+            && context == &self.target.context
+        {
+            for ty in types {
+                if ty.group.is_empty() && ty.kind == "Secret" {
+                    continue;
+                }
+                if !items
+                    .iter()
+                    .any(|item| item.group == ty.group && item.plural == ty.plural)
+                {
+                    items.push(ty.clone());
+                }
+            }
+        }
+        items
+    }
+
+    fn open_catalog(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.modal = Some(Modal::Types {
+            items: self.explorer_catalog(),
+            selected: 0,
+            query: String::new(),
+            loading: true,
+            error: String::new(),
+        });
+        self.dispatch(
+            Request::DiscoverTypes {
+                target: self.target.clone(),
+            },
+            "Discovering API resource types…",
+        );
+    }
+
+    fn browse_custom(&mut self) {
+        if let Some(resource) = self.current().cloned() {
+            match crate::custom::definitions(serde_json::json!({"items":[resource.raw]})).and_then(
+                |types| {
+                    types
+                        .into_iter()
+                        .next()
+                        .context("No served version is available")
+                },
+            ) {
+                Ok(resource_type) => self.open_type(resource_type),
+                Err(error) => self.terminal_failed("Custom resource browser", error),
+            }
+        }
+    }
+
+    fn open_session(&mut self, exec: bool) {
+        if self.busy || self.terminals.len() >= 8 || self.demo || self.target.context.is_empty() {
+            self.terminal_failed("Kubernetes session", anyhow::anyhow!(
+                "Select a live context and wait for the current request. Sessions are disabled in demo mode. At most 8 tabs may be open."));
+            return;
+        }
+        let pod = self
+            .current()
+            .filter(|resource| resource.raw["kind"] == "Pod");
+        match crate::sessions::Editor::new(&self.target, pod, exec) {
+            Ok(mut editor) => {
+                if !exec
+                    && let Some(resource) = self
+                        .current()
+                        .filter(|resource| resource.raw["kind"] == "Service")
+                {
+                    editor.fields[0].value = resource.namespace.clone().unwrap_or_default();
+                    editor.fields[1].value = format!("service/{}", resource.name);
+                    if let Some(port) = resource
+                        .raw
+                        .pointer("/spec/ports/0/port")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        editor.fields[3].value = port.to_string();
+                    }
+                }
+                self.modal = Some(Modal::Session { editor });
+            }
+            Err(error) => self.terminal_failed("Kubernetes session", error),
+        }
+    }
+
+    fn open_utility(&mut self) {
+        if self.busy || self.demo || self.terminals.len() >= 8 || self.target.context.is_empty() {
+            self.terminal_failed("Utility pod", anyhow::anyhow!(
+                "Choose a live context and wait for the current request. Demo mode cannot create pods; at most 8 terminal tabs may be open."
+            ));
+            return;
+        }
+        let mut target = self.target.clone();
+        if self.kind == Kind::Namespaces && self.view == View::Resources {
+            target.namespace = self.current().map(|namespace| namespace.name.clone());
+        } else if let Some(namespace) = self
+            .current()
+            .and_then(|resource| resource.namespace.clone())
+        {
+            target.namespace = Some(namespace);
+        }
+        match crate::sessions::Editor::utility(&target) {
+            Ok(editor) => self.modal = Some(Modal::Session { editor }),
+            Err(error) => self.terminal_failed("Utility pod", error),
+        }
+    }
+
+    fn change_input(&mut self, scale: bool) {
+        if let Some(resource) = self.current().cloned() {
+            let input = if scale {
+                resource.raw["spec"]["replicas"]
+                    .as_u64()
+                    .unwrap_or(1)
+                    .to_string()
+            } else {
+                let seconds = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |time| time.as_secs());
+                format!(
+                    "{}-manual-{seconds}",
+                    resource
+                        .name
+                        .chars()
+                        .take(35)
+                        .collect::<String>()
+                        .trim_end_matches('-')
+                )
+            };
+            self.modal = Some(Modal::ChangeInput {
+                resource: Box::new(resource),
+                scale,
+                input,
+                error: String::new(),
+            });
+        }
+    }
+
+    fn review_change(&mut self, resource: Box<Resource>, change: crate::operations::Change) {
+        match crate::operations::review(&self.target, &resource, &change) {
+            Ok(review) => {
+                self.modal = Some(Modal::ChangeConfirm {
+                    resource,
+                    change,
+                    review,
+                    input: String::new(),
+                    scroll: 0,
+                })
+            }
+            Err(error) => self.terminal_failed("Workload change", error),
+        }
+    }
+
     fn start_local_shell(&mut self) {
         if self.busy || self.terminals.len() >= 8 || self.demo || self.target.context.is_empty() {
             self.modal = Some(Modal::Text { title:"Local shell unavailable".into(), body:"Select a live context and wait for the current request to finish. Local shells are disabled in demo mode. At most 8 terminal tabs may be open.".into(), scroll:0 });
@@ -884,18 +1628,58 @@ impl App {
     }
 
     pub fn prepare_terminals(&mut self, cols: u16, rows: u16) {
-        if let Some(plan) = self.pending_ssh.take() {
-            self.status = format!("SSH · {}", plan.preview());
-            match crate::ssh_terminal::Session::start(plan, cols, rows) {
-                Ok(session) => {
+        if let Some(plan) = self.pending_session.take() {
+            let args = match plan.args() {
+                Ok(args) => args,
+                Err(error) => {
+                    self.terminal_failed("Kubernetes session", error);
+                    return;
+                }
+            };
+            let span = self
+                .command_log
+                .start(std::process::Command::new("kubectl").args(args));
+            match crate::ssh_terminal::Session::kubernetes(
+                plan,
+                self.kubeconfig.as_deref(),
+                cols,
+                rows,
+            ) {
+                Ok(mut session) => {
+                    session.command_span = Some(span);
+                    self.status = session.origin.title();
                     self.terminals.push(session);
                     self.terminal_selected = self.terminals.len() - 1;
                     self.terminal_focused = true;
                 }
-                Err(error) => self.terminal_failed("SSH", error),
+                Err(error) => {
+                    span.finish(false);
+                    self.terminal_failed("Kubernetes session", error);
+                }
+            }
+        }
+        if let Some(plan) = self.pending_ssh.take() {
+            self.status = format!("SSH · {}", plan.preview());
+            let span = self
+                .command_log
+                .start_description("ssh [PTY session; route and remote command omitted]".into());
+            match crate::ssh_terminal::Session::start(plan, cols, rows) {
+                Ok(mut session) => {
+                    session.command_span = Some(span);
+                    self.terminals.push(session);
+                    self.terminal_selected = self.terminals.len() - 1;
+                    self.terminal_focused = true;
+                }
+                Err(error) => {
+                    span.finish(false);
+                    self.terminal_failed("SSH", error);
+                }
             }
         }
         if let Some((target, context)) = self.pending_local.take() {
+            let span = self
+                .command_log
+                .start_description("local shell [PTY session; input not recorded]".into());
             match crate::ssh_terminal::Session::local(
                 target,
                 context,
@@ -903,14 +1687,18 @@ impl App {
                 cols,
                 rows,
             ) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    session.command_span = Some(span);
                     self.terminals.push(session);
                     self.terminal_selected = self.terminals.len() - 1;
                     self.terminal_focused = true;
                     self.status =
                         "Local shell ready · commands run with your local permissions".into();
                 }
-                Err(error) => self.terminal_failed("Local shell", error),
+                Err(error) => {
+                    span.finish(false);
+                    self.terminal_failed("Local shell", error);
+                }
             }
         }
         for session in &mut self.terminals {
@@ -966,29 +1754,143 @@ impl App {
         }
     }
 
+    fn open_network_filter(&mut self) {
+        let items = crate::network::Filter::ALL
+            .into_iter()
+            .map(|filter| {
+                let count = self.rows.iter().filter(|row| filter.matches(row)).count();
+                (
+                    format!("{} ({count} loaded)", filter.label()),
+                    QuickAction::NetworkFilter(filter),
+                )
+            })
+            .collect();
+        let selected = crate::network::Filter::ALL
+            .iter()
+            .position(|filter| *filter == self.network_filter)
+            .unwrap_or(0);
+        self.modal = Some(Modal::Actions { items, selected });
+    }
+
     fn open_actions(&mut self) {
-        if self.busy || self.current().is_none() {
+        if self.busy {
             return;
         }
-        let items: Vec<(String, Option<Action>)> = match self.kind {
+        if self.current().is_none() {
+            self.modal = Some(Modal::Actions {
+                items: vec![("Create utility pod (BusyBox)…".into(), QuickAction::Utility)],
+                selected: 0,
+            });
+            return;
+        }
+        let mut items: Vec<(String, QuickAction)> = match self.kind {
             Kind::Nodes => [Action::Cordon, Action::Uncordon, Action::Drain]
                 .iter()
-                .map(|a| (a.label().to_owned(), Some(*a)))
+                .map(|a| (a.label().to_owned(), QuickAction::Mutate(*a)))
                 .chain(std::iter::once((
                     "SSH · configured bastion / Teleport".into(),
-                    None,
+                    QuickAction::Ssh,
+                )))
+                .chain(std::iter::once((
+                    "Run SSH command…".into(),
+                    QuickAction::SshCommand,
                 )))
                 .collect(),
-            Kind::Pods => vec![("View pod logs".into(), None)],
-            Kind::Deployments => vec![(Action::Restart.label().into(), Some(Action::Restart))],
-            Kind::Namespaces => vec![("Use this namespace".into(), None)],
-            Kind::ResourceQuotas => vec![("Edit namespace quota limits".into(), None)],
-            Kind::Argo => vec![("Inspect Argo resource JSON (read-only)".into(), None)],
+            Kind::Pods => vec![
+                ("View pod logs".into(), QuickAction::Logs),
+                ("Open container shell".into(), QuickAction::Exec),
+                ("Port-forward pod / Service".into(), QuickAction::Forward),
+                (
+                    "DELETE Pod…".into(),
+                    QuickAction::Delete(crate::operations::DeleteKind::Pod),
+                ),
+            ],
+            Kind::Deployments => vec![
+                (
+                    Action::Restart.label().into(),
+                    QuickAction::Mutate(Action::Restart),
+                ),
+                ("Scale replicas".into(), QuickAction::Scale),
+            ],
+            Kind::Namespaces => vec![
+                ("Use this namespace".into(), QuickAction::Namespace),
+                (
+                    "DELETE ENTIRE Namespace…".into(),
+                    QuickAction::Delete(crate::operations::DeleteKind::Namespace),
+                ),
+            ],
+            Kind::ResourceQuotas => {
+                vec![("Edit namespace quota limits".into(), QuickAction::Quota)]
+            }
+            Kind::Argo => vec![(
+                "Inspect Argo resource JSON (read-only)".into(),
+                QuickAction::Json,
+            )],
+            Kind::Custom => vec![("Inspect resource JSON".into(), QuickAction::Json)],
+            Kind::Network => vec![(
+                "Inspect network resource JSON (read-only)".into(),
+                QuickAction::Json,
+            )],
         };
+        if self.kind == Kind::Custom
+            && let Some(resource) = self.current()
+        {
+            match resource.raw["kind"].as_str() {
+                Some("CustomResourceDefinition") => {
+                    items.insert(0, ("Browse instances".into(), QuickAction::Browse))
+                }
+                Some("CronJob") => {
+                    let suspend = resource.raw["spec"]["suspend"] != true;
+                    items.push((
+                        if suspend {
+                            "Suspend schedule"
+                        } else {
+                            "Resume schedule"
+                        }
+                        .into(),
+                        QuickAction::Suspend(suspend),
+                    ));
+                    items.push(("Create Job from CronJob".into(), QuickAction::Trigger));
+                }
+                Some("Job") => items.push((
+                    "View Job logs (kubectl-selected Pod)".into(),
+                    QuickAction::Logs,
+                )),
+                Some("Pod") => items.push(("Open container shell".into(), QuickAction::Exec)),
+                Some("Service") => {
+                    items.push(("Port-forward Service".into(), QuickAction::Forward))
+                }
+                Some("Deployment") => items.push(("Scale replicas".into(), QuickAction::Scale)),
+                _ => {}
+            }
+            if resource.raw["kind"] == "Job" {
+                items.push((
+                    "DELETE Job and owned Pods…".into(),
+                    QuickAction::Delete(crate::operations::DeleteKind::Job),
+                ));
+            } else if resource.raw["kind"] == "Pod" {
+                items.push((
+                    "DELETE Pod…".into(),
+                    QuickAction::Delete(crate::operations::DeleteKind::Pod),
+                ));
+            } else if resource.raw["kind"] == "Namespace" {
+                items.push((
+                    "DELETE ENTIRE Namespace…".into(),
+                    QuickAction::Delete(crate::operations::DeleteKind::Namespace),
+                ));
+            }
+        }
+        items.push(("Create utility pod (BusyBox)…".into(), QuickAction::Utility));
         self.modal = Some(Modal::Actions { items, selected: 0 });
     }
 
     pub fn key(&mut self, key: KeyEvent) {
+        if self.modal.is_none() && key.code == KeyCode::F(9) {
+            self.modal = Some(Modal::Sessions {
+                selected: self.terminal_selected,
+            });
+            return;
+        }
         if self.modal.is_none() && key.code == KeyCode::F(7) {
             if self.terminals.is_empty() {
                 self.start_local_shell();
@@ -1037,6 +1939,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Esc && self.busy && !self.mutating {
+            self.pending_type = None;
             self.pending_navigation = None;
             if let Some(worker) = &self.worker {
                 worker.cancel_read();
@@ -1072,11 +1975,14 @@ impl App {
         if self.busy
             && matches!(
                 key.code,
-                KeyCode::Char('1'..='8' | 'c' | 'n' | 'a') | KeyCode::Tab | KeyCode::BackTab
+                KeyCode::Char('0'..='9' | 'c' | 'n' | 'a' | 'f') | KeyCode::Tab | KeyCode::BackTab
             )
         {
             if !self.cancelling
-                && matches!(key.code,KeyCode::Char(ch) if ch.to_digit(10).is_some_and(|number|number as usize==self.tab_index()+1))
+                && matches!(key.code,KeyCode::Char(ch) if ch.to_digit(10).is_some_and(|number| {
+                    let index = if number == 0 { 9 } else { number as usize - 1 };
+                    index == self.tab_index()
+                }))
             {
                 return;
             }
@@ -1084,6 +1990,7 @@ impl App {
                 self.status = "A mutation is running · wait for its result before switching".into();
             } else {
                 self.pending_navigation = Some(key);
+                self.pending_type = None;
                 if let Some(worker) = &self.worker {
                     worker.cancel_read();
                 }
@@ -1093,7 +2000,24 @@ impl App {
             }
             return;
         }
+        if self.view == View::Repos && self.repo_key(key) {
+            return;
+        }
         match key.code {
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.show_command_log = !self.show_command_log;
+            }
+            KeyCode::Char('L') => self.open_links(),
+            KeyCode::Char('T') => {
+                self.modal = Some(Modal::Themes {
+                    selected: crate::theme::Theme::ALL
+                        .iter()
+                        .position(|theme| *theme == self.theme)
+                        .unwrap_or(0),
+                    original: self.theme,
+                });
+            }
+            KeyCode::Char('f') if self.view != View::Metrics && !self.busy => self.open_repos(),
             KeyCode::Char('q') | KeyCode::F(10) => self.quit(),
             KeyCode::Char(ch @ ('y' | 'Y')) => {
                 if let Some(resource) = self.current() {
@@ -1119,12 +2043,31 @@ impl App {
             }
             KeyCode::Char(':') => {
                 if let Some(resource) = self.current() {
-                    match backend::prepared_commands(
-                        &self.target,
-                        self.kind,
-                        resource,
-                        self.kubeconfig.as_deref(),
-                    ) {
+                    let commands = if self.kind == Kind::Network {
+                        crate::network::resource_type(&resource.raw).and_then(|ty| {
+                            backend::prepared_custom_commands(
+                                &self.target,
+                                &ty,
+                                resource,
+                                self.kubeconfig.as_deref(),
+                            )
+                        })
+                    } else if self.kind == Kind::Custom {
+                        backend::prepared_custom_commands(
+                            &self.target,
+                            &self.custom_type,
+                            resource,
+                            self.kubeconfig.as_deref(),
+                        )
+                    } else {
+                        backend::prepared_commands(
+                            &self.target,
+                            self.kind,
+                            resource,
+                            self.kubeconfig.as_deref(),
+                        )
+                    };
+                    match commands {
                         Ok(items) => self.modal = Some(Modal::Commands { items, selected: 0 }),
                         Err(error) => {
                             self.warning = format!("{error:#}");
@@ -1141,13 +2084,64 @@ impl App {
                     );
                 }
             }
+            KeyCode::Enter
+                if self.kind == Kind::Custom
+                    && self.current().is_some_and(|resource| {
+                        resource.raw["kind"] == "CustomResourceDefinition"
+                    })
+                    && !self.busy =>
+            {
+                self.browse_custom()
+            }
             KeyCode::Right if self.view == View::Resources => self.inspector_focused = true,
             KeyCode::Char('v') if self.view == View::Resources => {
+                self.inspector_relations = false;
                 self.inspector_raw = !self.inspector_raw;
                 self.details_scroll = 0;
             }
+            KeyCode::Char('o') if self.view == View::Resources && !self.busy => {
+                if let Some(resource) = self.current().cloned() {
+                    self.inspector_relations = true;
+                    self.details_scroll = 0;
+                    self.relations = None;
+                    self.dispatch(
+                        Request::Relations {
+                            target: self.target.clone(),
+                            resource,
+                        },
+                        "Loading resource relationships…",
+                    );
+                }
+            }
+            KeyCode::Char('e') if self.view == View::Resources && self.kind == Kind::Pods => {
+                self.open_session(true)
+            }
+            KeyCode::Char('p') if !self.busy => self.open_session(false),
+            KeyCode::F(4) if !self.busy => {
+                let mut target = self.target.clone();
+                if let Some(resource) = self.current()
+                    && resource.namespace.is_some()
+                {
+                    target.namespace = resource.namespace.clone();
+                }
+                self.dispatch(
+                    Request::Permissions { target },
+                    "Reading effective permission rules…",
+                );
+            }
+            KeyCode::Char('b') if self.view == View::Resources && self.kind == Kind::Network => {
+                self.open_network_filter();
+            }
+            KeyCode::Char('b')
+                if self.view == View::Resources && self.kind == Kind::Custom && !self.busy =>
+            {
+                self.open_catalog();
+            }
             KeyCode::Char('s') if self.view == View::Resources && self.kind == Kind::Nodes => {
                 self.start_ssh()
+            }
+            KeyCode::Char('S') if self.view == View::Resources && self.kind == Kind::Nodes => {
+                self.open_ssh_command()
             }
             KeyCode::Left => self.inspector_focused = false,
             KeyCode::F(6) if self.view == View::Resources => {
@@ -1174,9 +2168,17 @@ impl App {
                 self.filter.clear();
                 self.selected = 0;
             }
-            KeyCode::Char(ch @ '1'..='8') => self.select_tab((ch as u8 - b'1') as usize),
-            KeyCode::Tab => self.select_tab((self.tab_index() + 1) % 8),
-            KeyCode::BackTab => self.select_tab((self.tab_index() + 7) % 8),
+            KeyCode::Char(ch @ '1'..='9') => self.select_tab((ch as u8 - b'1') as usize),
+            KeyCode::Char('0') => self.select_tab(9),
+            KeyCode::Tab => self.select_tab((self.tab_index() + 1) % 11),
+            KeyCode::BackTab => self.select_tab((self.tab_index() + 10) % 11),
+            KeyCode::Char('i') if self.view == View::Resources && self.kind == Kind::Network => {
+                self.modal = Some(Modal::Text {
+                    title: "Network API discovery and scope".into(),
+                    body: self.network_report.clone(),
+                    scroll: 0,
+                });
+            }
             KeyCode::Char('i') if self.view == View::Resources && self.kind == Kind::Argo => {
                 self.modal = Some(Modal::Text {
                     title: "Argo API discovery · selected context".into(),
@@ -1354,9 +2356,358 @@ impl App {
             return;
         };
         if key.code == KeyCode::Esc {
+            if let Modal::Themes { original, .. } = modal {
+                self.theme = original;
+            }
             return;
         }
         match &mut modal {
+            Modal::Themes { selected, .. } => {
+                match key.code {
+                    KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
+                        *selected = (*selected + crate::theme::Theme::ALL.len() - 1)
+                            % crate::theme::Theme::ALL.len();
+                    }
+                    KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                        *selected = (*selected + 1) % crate::theme::Theme::ALL.len();
+                    }
+                    KeyCode::Enter => return,
+                    _ => {}
+                }
+                self.theme = crate::theme::Theme::ALL[*selected];
+            }
+            Modal::SshConnect {
+                context,
+                resource,
+                manual,
+                input,
+                error,
+            } => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if *context != self.target.context
+                        || self.terminals.len() >= 8
+                        || self.mutating
+                        || self.demo
+                    {
+                        *error = "Context changed, terminal limit reached, or connection unavailable; reopen the form".into();
+                    } else if *manual {
+                        let plan = self.ssh_config.route(context).and_then(|route| {
+                            crate::ssh::Plan::manual(context.clone(), input, route)
+                        });
+                        match plan {
+                            Ok(plan) => {
+                                self.pending_ssh = Some(plan);
+                                self.status =
+                                    "Opening SSH to manual IP · no Kubernetes identity check"
+                                        .into();
+                                return;
+                            }
+                            Err(validation) => *error = format!("{validation:#}"),
+                        }
+                    } else if let Some(resource) = resource {
+                        self.start_ssh_command(Some((**resource).clone()), None);
+                        return;
+                    } else {
+                        *error = "No Node selected; switch to manual IP".into();
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
+                            *manual = resource.is_none() || !*manual;
+                            error.clear();
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            input.clear()
+                        }
+                        KeyCode::Backspace if *manual => {
+                            input.pop();
+                        }
+                        KeyCode::Char(ch) if *manual && !ch.is_control() => {
+                            if input.len() + ch.len_utf8() <= 128 {
+                                input.push(ch);
+                            } else {
+                                *error = "IP address input exceeds 128 bytes".into();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Modal::Links {
+                items,
+                tab,
+                query,
+                selected,
+                notice,
+            } => {
+                let count = items
+                    .iter()
+                    .filter(|link| tab.contains(link) && link.matches(query))
+                    .count();
+                match key.code {
+                    KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => {
+                        *tab = tab.next(matches!(key.code, KeyCode::BackTab | KeyCode::Left));
+                        query.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Down => *selected = (*selected + 1).min(count.saturating_sub(1)),
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Backspace => {
+                        query.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() && query.len() < 256 => {
+                        query.push(ch);
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if self.demo {
+                            *notice = "Browser opening is disabled in demo mode".into();
+                        } else if self.opening_link {
+                            *notice =
+                                "Browser launch in progress; wait before opening another link"
+                                    .into();
+                        } else if let Some(link) = items
+                            .iter()
+                            .filter(|link| tab.contains(link) && link.matches(query))
+                            .nth(*selected)
+                            .cloned()
+                        {
+                            let name = link.name.clone();
+                            match self
+                                .browser
+                                .get_or_insert_with(crate::links::BrowserWorker::start)
+                                .open(link)
+                            {
+                                Ok(()) => {
+                                    self.opening_link = true;
+                                    *notice = format!("Requesting browser for {name}…");
+                                }
+                                Err(error) => *notice = format!("{error:#}"),
+                            }
+                        } else {
+                            *notice = "No matching link selected".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Modal::SshCommand {
+                context,
+                resource,
+                input,
+                error,
+            } => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if *context != self.target.context {
+                        *error = "Context changed; reopen the command form".into();
+                    } else if let Err(validation) = crate::ssh::Plan::validate_command(input) {
+                        *error = format!("{validation:#}");
+                    } else {
+                        self.start_ssh_command(Some((**resource).clone()), Some(input.clone()));
+                        return;
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            input.clear()
+                        }
+                        KeyCode::Backspace => {
+                            input.pop();
+                        }
+                        KeyCode::Char(ch) if !ch.is_control() => {
+                            if input.len() + ch.len_utf8() <= 4096 {
+                                input.push(ch);
+                            } else {
+                                *error = "Command exceeds 4096 bytes".into();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Modal::RepoForm(form) => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match form.validate() {
+                        Ok(()) => {
+                            self.mutating = true;
+                            self.dispatch_repo(crate::repos::Op::Apply(form.clone()));
+                            return;
+                        }
+                        Err(error) => form.error = format!("{error:#}"),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::Down => {
+                            form.selected = (form.selected + 1) % form.fields.len()
+                        }
+                        KeyCode::BackTab | KeyCode::Up => {
+                            form.selected =
+                                (form.selected + form.fields.len() - 1) % form.fields.len()
+                        }
+                        KeyCode::Backspace => {
+                            form.fields[form.selected].1.pop();
+                        }
+                        KeyCode::Char(ch)
+                            if !ch.is_control() && form.fields[form.selected].1.len() < 8192 =>
+                        {
+                            form.fields[form.selected].1.push(ch)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Modal::Session { editor } => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match editor.plan() {
+                        Ok(plan)
+                            if self.terminals.len() < 8
+                                && !self.demo
+                                && !self.busy
+                                && plan.target.context == self.target.context =>
+                        {
+                            self.dispatch(
+                                Request::PrepareSession {
+                                    plan: Box::new(plan),
+                                },
+                                "Preparing session · checking selected destination…",
+                            );
+                            return;
+                        }
+                        Ok(_) => {
+                            editor.error =
+                                "Context changed or terminal limit reached; reopen the form".into()
+                        }
+                        Err(error) => editor.error = format!("{error:#}"),
+                    }
+                } else {
+                    editor.key(key);
+                }
+            }
+            Modal::Sessions { selected } => match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(self.terminals.len().saturating_sub(1))
+                }
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Enter if *selected < self.terminals.len() => {
+                    self.terminal_selected = *selected;
+                    self.terminal_focused = true;
+                    return;
+                }
+                KeyCode::Delete => {
+                    self.close_terminal(*selected);
+                    if self.modal.is_some() {
+                        return;
+                    }
+                    *selected = (*selected).min(self.terminals.len().saturating_sub(1));
+                }
+                _ => {}
+            },
+            Modal::Types {
+                items,
+                selected,
+                query,
+                ..
+            } => {
+                let filtered: Vec<_> = items
+                    .iter()
+                    .filter(|ty| ty.label().to_lowercase().contains(&query.to_lowercase()))
+                    .collect();
+                match key.code {
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(filtered.len().saturating_sub(1))
+                    }
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Char(ch) => {
+                        query.push(ch);
+                        *selected = 0;
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(ty) = filtered.get(*selected) {
+                            self.open_type((*ty).clone());
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Modal::ChangeInput {
+                resource,
+                scale,
+                input,
+                error,
+            } => match key.code {
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(ch) if input.len() < 253 && !ch.is_control() => input.push(ch),
+                KeyCode::Enter => {
+                    let change = if *scale {
+                        input
+                            .parse::<u32>()
+                            .context("Replicas must be a nonnegative integer")
+                            .map(|replicas| crate::operations::Change::Scale { replicas })
+                    } else {
+                        Ok(crate::operations::Change::Trigger {
+                            job_name: input.clone(),
+                        })
+                    };
+                    match change.and_then(|change| {
+                        Ok((
+                            crate::operations::review(&self.target, resource, &change)?,
+                            change,
+                        ))
+                    }) {
+                        Ok((review, change)) => {
+                            self.modal = Some(Modal::ChangeConfirm {
+                                resource: resource.clone(),
+                                change,
+                                review,
+                                input: String::new(),
+                                scroll: 0,
+                            });
+                            return;
+                        }
+                        Err(failure) => *error = format!("{failure:#}"),
+                    }
+                }
+                _ => {}
+            },
+            Modal::ChangeConfirm {
+                resource,
+                change,
+                input,
+                scroll,
+                ..
+            } => match key.code {
+                KeyCode::PageDown => *scroll = scroll.saturating_add(5),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(5),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(ch) if input.len() < 512 => input.push(ch),
+                KeyCode::Enter if *input == resource.identity() => {
+                    self.mutating = true;
+                    self.dispatch(
+                        Request::Change {
+                            target: self.target.clone(),
+                            resource: *resource.clone(),
+                            change: change.clone(),
+                        },
+                        "Validating confirmed resource change…",
+                    );
+                    return;
+                }
+                _ => {}
+            },
             Modal::QuotaEdit { resource, editor } => {
                 if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
                     match editor
@@ -1531,18 +2882,54 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
                 KeyCode::Enter => {
                     if let Some((_, action)) = items.get(*selected) {
-                        if let Some(action) = action {
-                            self.action(*action);
-                        } else if self.kind == Kind::Nodes {
-                            self.start_ssh();
-                        } else if self.kind == Kind::Pods {
-                            self.logs();
-                        } else if self.kind == Kind::ResourceQuotas {
-                            self.edit_quota();
-                        } else if self.kind == Kind::Argo {
-                            self.key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
-                        } else if let Some(resource) = self.current() {
-                            self.select_namespace(Some(resource.name.clone()));
+                        match action {
+                            QuickAction::Utility => self.open_utility(),
+                            QuickAction::RepoAction(action) => self.repo_form(*action),
+                            QuickAction::NetworkFilter(filter) => {
+                                self.network_filter = *filter;
+                                self.selected = 0;
+                                self.details_scroll = 0;
+                                self.refresh_selection = None;
+                                self.inspector_relations = false;
+                                self.status = format!(
+                                    "Network type: {} · / text filter · b change type",
+                                    filter.label()
+                                );
+                            }
+                            QuickAction::Mutate(action) => self.action(*action),
+                            QuickAction::Ssh => self.start_ssh(),
+                            QuickAction::SshCommand => self.open_ssh_command(),
+                            QuickAction::Logs => self.logs(),
+                            QuickAction::Exec => self.open_session(true),
+                            QuickAction::Forward => self.open_session(false),
+                            QuickAction::Quota => self.edit_quota(),
+                            QuickAction::Json => {
+                                self.key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE))
+                            }
+                            QuickAction::Browse => self.browse_custom(),
+                            QuickAction::Scale => self.change_input(true),
+                            QuickAction::Trigger => self.change_input(false),
+                            QuickAction::Delete(kind) => {
+                                if let Some(resource) = self.current().cloned() {
+                                    self.review_change(
+                                        Box::new(resource),
+                                        crate::operations::Change::Delete { kind: *kind },
+                                    );
+                                }
+                            }
+                            QuickAction::Suspend(suspend) => {
+                                if let Some(resource) = self.current().cloned() {
+                                    self.review_change(
+                                        Box::new(resource),
+                                        crate::operations::Change::Suspend { suspend: *suspend },
+                                    );
+                                }
+                            }
+                            QuickAction::Namespace => {
+                                if let Some(resource) = self.current() {
+                                    self.select_namespace(Some(resource.name.clone()));
+                                }
+                            }
                         }
                     }
                     return;
@@ -1563,9 +2950,16 @@ NAVIGATION
   2 / 3 / 4 / 5    Nodes / Pods / Deployments / Namespaces
   7                Namespace ResourceQuotas; e edits limits
   8                Argo: Applications, ApplicationSets, Workflows (read-only)
+  9 / b            Explorer / choose CRDs, Jobs, CronJobs, Services, PVC/PV/classes
+  0                Network: namespace routes, Services, endpoints, component pods
+  i (Network)      API discovery, source counts, scope and individual errors
+  b (Network)      Choose resource type; independent of namespace and text filter
+  Enter (CRD)      Browse instances using a served version
   i (Argo)         API discovery, source counts and individual permission errors
   i (Overview)     Detected component hints and evidence
   Tab / Shift+Tab  Next / previous view
+  F12 / F11        Split/unsplit left and right views / switch active view
+  f (not Metrics) Local repositories; Enter open, Backspace parent, e editor
   j k / arrows     Select resource
   g G              First / last resource
   /                Filter by name, namespace or status
@@ -1574,19 +2968,29 @@ NAVIGATION
   Right / Left     Focus inspector / resource list
   F6               Toggle list / inspector focus; arrows scroll active pane
   v                Toggle readable summary / raw JSON in the inspector
-  s (Nodes)        Interactive SSH using the route in --ssh-config
+  o                Load relationships into the inspector (explicit API reads)
+  F4               Effective permission rules in the resource/selected/default namespace
+  s (Nodes)        Confirm selected Node or choose manual IP; Ctrl+S connects
+  Shift+L          Personal and current-context links; type to filter, Enter opens browser
+  Shift+T          Theme selector: arrows preview, Enter keeps, Esc reverts
+  Ctrl+L           Toggle compact command log outside terminals/forms/filter input
+  S (Nodes)        Remote SSH command; Ctrl+S executes; output/exit status retained
   t / s            Metrics: group nodes/namespaces/pods; sort CPU/RAM
   h / [ / ]        Metrics: history range; previous/next chart
   f                Metrics: show configured Grafana link
 
 TERMINALS (TUI ONLY)
   F7               Open local shell / toggle terminal and resource focus
-  F8               New local shell tab (up to 8 local/SSH tabs)
+  F8               New local shell tab (up to 8 total tabs)
+  F9               List sessions; Enter focus; Delete stop/close
+  e (Pods)         Choose container and shell; Ctrl+S starts exec
+  Space / F2       Create utility pod (BusyBox): type RUN, Ctrl+S creates/attaches
+  p                Configure pod/Service TCP port-forward; Ctrl+S starts
   Ctrl+PgUp/PgDn   Switch terminal tabs while terminal is focused
   Ctrl+]           Close focused terminal tab
   Ctrl+C / Esc     Passed to the focused terminal, not application shortcuts
   Local tabs       Start with selected context/namespace; all namespaces uses default
-  Caution          Full local/SSH shell permissions; no mutation confirmations
+  Caution          Local/SSH/container commands bypass mutation confirmations
   Exit             Quitting the TUI closes its terminal sessions
 
 CLUSTER
@@ -1598,8 +3002,10 @@ CLUSTER
 ACTIONS
   Space / F2       Actions for selected resource
   x / u / d        Cordon / uncordon / drain node
-  l                Pod logs (last 300 lines per container)
+  l                Pod/Job logs snapshot (Job: one kubectl-selected Pod)
   R                Restart deployment
+  Space (Deploy)   Includes guarded replica scaling (autoscalers/GitOps may override)
+  Space (CronJob)  Suspend/resume scheduling or create a Job, with confirmation
   !                Last error / kubectl warnings
 
   ? / F1           Help
@@ -1614,6 +3020,239 @@ Use --demo for an offline preview; mutations are disabled.";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_can_open_nodepools_directly_and_queues_selection_during_discovery() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('9'));
+        assert!(matches!(app.modal, Some(Modal::Types { .. })));
+        for ch in "nodepools".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.busy = true;
+        press(&mut app, KeyCode::Enter);
+        assert!(app.cancelling && app.pending_type.as_ref().unwrap().plural == "nodepools");
+        app.complete(Err(anyhow::anyhow!("cancelled")));
+        assert!(app.pending_type.is_none() && !app.cancelling);
+        assert_eq!(app.custom_type.kind, "NodePool");
+        assert!(!app.rows.is_empty());
+        app.target.context = "another-cluster".into();
+        assert!(
+            !app.explorer_catalog()
+                .iter()
+                .any(|ty| ty.kind == "NodePool")
+        );
+    }
+
+    #[test]
+    fn namespace_deletion_requires_exact_identity_and_can_be_cancelled() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('5'));
+        let resource = Box::new(app.current().unwrap().clone());
+        app.review_change(
+            resource,
+            crate::operations::Change::Delete {
+                kind: crate::operations::DeleteKind::Namespace,
+            },
+        );
+        for ch in "wrong".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Some(Modal::ChangeConfirm { .. })));
+        assert!(!app.busy);
+        press(&mut app, KeyCode::PageDown);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ChangeConfirm { scroll: 5, .. })
+        ));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && !app.busy);
+    }
+
+    #[test]
+    fn explorer_browses_served_crds_and_workload_actions_require_review() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('9')));
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.kind, Kind::Custom);
+        assert_eq!(app.custom_type.kind, "CustomResourceDefinition");
+        assert!(!app.rows.is_empty());
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.custom_type.kind, "NodePool");
+        assert!(!app.custom_type.namespaced);
+        assert_eq!(app.current().unwrap().raw["kind"], "NodePool");
+        app.key(KeyEvent::from(KeyCode::Char('b')));
+        for ch in "cronjob".chars() {
+            app.key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.custom_type.kind, "CronJob");
+        app.key(KeyEvent::from(KeyCode::Char(' ')));
+        app.key(KeyEvent::from(KeyCode::Down));
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ChangeConfirm {
+                change: crate::operations::Change::Suspend { suspend: true },
+                ..
+            })
+        ));
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::ChangeConfirm { .. })));
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.key(KeyEvent::from(KeyCode::Char('4')));
+        app.open_actions();
+        app.key(KeyEvent::from(KeyCode::Down));
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ChangeInput { scale: true, .. })
+        ));
+        app.key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::ChangeConfirm { .. })));
+    }
+
+    #[test]
+    fn network_type_selector_combines_with_text_and_namespace_without_reloading() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('0'));
+        app.filter = "gateway".into();
+        let count = app.rows.len();
+        app.busy = true;
+        press(&mut app, KeyCode::Char('b'));
+        assert!(
+            matches!(&app.modal, Some(Modal::Actions { items, .. }) if items.len() == crate::network::Filter::ALL.len())
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.network_filter, crate::network::Filter::Services);
+        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.rows.len(), count);
+        assert!(app.busy);
+        assert_eq!(app.filter, "gateway");
+        app.busy = false;
+        app.select_namespace(Some("payments".into()));
+        assert_eq!(app.kind, Kind::Network);
+        assert_eq!(app.network_filter, crate::network::Filter::Services);
+        assert_eq!(app.filter, "gateway");
+        assert!(
+            app.visible()
+                .iter()
+                .all(|r| r.raw["kind"] == "Service" && r.namespace.as_deref() == Some("payments"))
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_empty());
+        assert_eq!(app.network_filter, crate::network::Filter::Services);
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.network_filter, crate::network::Filter::All);
+        assert_eq!(app.visible().len(), app.rows.len());
+    }
+
+    #[test]
+    fn network_pages_replace_cached_rows_and_remain_partial_until_completion() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('0'));
+        let old = app.rows.clone();
+        app.preserving_rows = true;
+        let mut refreshed = old[0].clone();
+        refreshed.name = "refreshed-first-page".into();
+        app.apply_resource_page(backend::ResourcePage {
+            target: app.target.clone(),
+            kind: Kind::Network,
+            rows: vec![refreshed.clone()],
+            first: true,
+            argo_source: None,
+        });
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].name, refreshed.name);
+        assert!(app.rows_partial && !app.preserving_rows);
+        app.apply_resource_page(backend::ResourcePage {
+            target: app.target.clone(),
+            kind: Kind::Network,
+            rows: vec![old[1].clone()],
+            first: false,
+            argo_source: None,
+        });
+        assert_eq!(app.rows.len(), 2);
+        assert!(app.rows_partial);
+        app.complete(Ok(Reply {
+            response: Response::Network(Box::new(crate::network::Inventory {
+                rows: app.rows.clone(),
+                report: "All network sources completed".into(),
+                partial: false,
+            })),
+            warnings: vec![],
+        }));
+        assert_eq!(app.rows.len(), 2);
+        assert!(!app.rows_partial && app.rows_loaded);
+    }
+
+    #[test]
+    fn network_tab_filters_hostnames_traces_routes_and_keeps_navigation() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.select_namespace(Some("payments".into()));
+        press(&mut app, KeyCode::Char('0'));
+        assert_eq!(app.kind, Kind::Network);
+        assert_eq!(app.tab_index(), 9);
+        assert!(!app.rows_partial && !app.failed);
+        assert!(
+            app.rows
+                .iter()
+                .all(|r| r.namespace.as_deref() == Some("payments"))
+        );
+        app.filter = "api.example.invalid".into();
+        assert_eq!(app.visible().len(), 1);
+        press(&mut app, KeyCode::Char('o'));
+        let trace = &app.relations.as_ref().unwrap().2;
+        assert!(
+            trace.contains("gateway-backend") && trace.contains("targetRef name and UID match")
+        );
+        press(&mut app, KeyCode::Char('i'));
+        assert!(
+            matches!(&app.modal, Some(Modal::Text { body, .. }) if body.contains("Scope: payments"))
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.view == View::Repos);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.view == View::Overview);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.view == View::Repos);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.kind, Kind::Network);
+        assert_eq!(app.tab_index(), 9);
+    }
+
+    #[test]
+    fn relations_load_into_the_inspector_and_sessions_are_disabled_in_demo() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('4')));
+        app.key(KeyEvent::from(KeyCode::Char('o')));
+        assert!(app.inspector_relations);
+        assert!(app.modal.is_none());
+        assert!(app.relations.as_ref().unwrap().2.contains("gateway-7cf8d"));
+        app.key(KeyEvent::from(KeyCode::Char('v')));
+        assert!(!app.inspector_relations);
+        for key in ['e', 'p'] {
+            app.key(KeyEvent::from(KeyCode::Char('3')));
+            app.key(KeyEvent::from(KeyCode::Char(key)));
+            assert!(matches!(app.modal, Some(Modal::Text { .. })));
+            assert!(app.terminals.is_empty() && app.pending_session.is_none());
+            app.key(KeyEvent::from(KeyCode::Esc));
+        }
+    }
     use crossterm::event::KeyModifiers;
 
     fn press(app: &mut App, code: KeyCode) {
@@ -1665,13 +3304,297 @@ mod tests {
         let node = app.current().unwrap().clone();
         let route =
             serde_json::from_value(serde_json::json!({"transport":"ssh","user":"alice"})).unwrap();
-        app.ssh_route = Some((app.target.context.clone(), route));
+        app.ssh_route = Some((app.target.context.clone(), route, None));
         app.complete(Ok(Reply {
             response: Response::SshNode(Box::new(node.clone())),
             warnings: vec![],
         }));
         assert_eq!(app.pending_ssh.as_ref().unwrap().node, node.name);
         assert!(app.modal.is_none());
+        assert!(app.terminals.is_empty());
+    }
+
+    #[test]
+    fn ssh_command_form_validates_and_pins_context_before_execution() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('S'));
+        assert!(matches!(app.modal, Some(Modal::Text { .. })));
+        press(&mut app, KeyCode::Esc);
+        app.demo = false;
+        press(&mut app, KeyCode::Char('S'));
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(&app.modal, Some(Modal::SshCommand { error, .. }) if !error.is_empty()));
+        for ch in "uptime".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.target.context = "different-context".into();
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.modal, Some(Modal::SshCommand { error, .. }) if error.contains("Context changed"))
+        );
+        assert!(app.pending_ssh.is_none() && app.ssh_route.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && !app.busy);
+    }
+
+    #[test]
+    fn links_menu_filters_without_changing_or_cancelling_the_current_view() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('0'));
+        app.links_config = serde_json::from_value(serde_json::json!({
+            "global":[{"name":"Wiki","url":"https://wiki.example.org/"}],
+            "contexts":{"demo-europe":[{"name":"Grafana","url":"https://grafana.example.org/"}]}
+        }))
+        .unwrap();
+        app.busy = true;
+        press(&mut app, KeyCode::Char('L'));
+        assert!(matches!(&app.modal, Some(Modal::Links { items, .. }) if items.len() == 3));
+        for ch in "grafana".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert!(matches!(&app.modal, Some(Modal::Links { query, .. }) if query == "grafana"));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.modal, Some(Modal::Links { notice, .. }) if notice.contains("disabled in demo"))
+        );
+        assert!(app.browser.is_none() && !app.opening_link);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && app.busy && !app.cancelling && app.kind == Kind::Network);
+        app.busy = false;
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('L'));
+        assert_eq!(app.filter, "L");
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn network_links_include_loaded_httpproxies_and_deduplicate_configured_urls() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('0'));
+        app.busy = true;
+        app.rows_partial = true;
+        press(&mut app, KeyCode::Char('L'));
+        let Some(Modal::Links { items, notice, .. }) = &app.modal else {
+            panic!("Expected links")
+        };
+        assert!(
+            items
+                .iter()
+                .any(|link| link.scope == "NETWORK" && link.url == "https://api.example.invalid/")
+        );
+        assert!(notice.contains("PARTIAL"));
+        press(&mut app, KeyCode::Esc);
+        app.links_config = serde_json::from_value(serde_json::json!({
+            "contexts":{"demo-europe":[{"name":"Configured dashboard","url":"https://api.example.invalid/"}]}
+        }))
+        .unwrap();
+        press(&mut app, KeyCode::Char('L'));
+        let Some(Modal::Links { items, .. }) = &app.modal else {
+            panic!("Expected links")
+        };
+        assert_eq!(
+            items
+                .iter()
+                .filter(|link| link.url == "https://api.example.invalid/")
+                .count(),
+            1
+        );
+        assert_eq!(items[0].name, "Configured dashboard");
+        press(&mut app, KeyCode::Esc);
+        app.busy = false;
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('L'));
+        let Some(Modal::Links { items, .. }) = &app.modal else {
+            panic!("Expected links")
+        };
+        assert!(items.iter().all(|link| link.scope != "NETWORK"));
+    }
+
+    #[test]
+    fn links_tabs_isolate_personal_global_and_cluster_and_reset_search() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.links_config = serde_json::from_value(serde_json::json!({
+            "personal":[{"name":"My board","url":"https://jira.example.org/mine"}],
+            "global":[{"name":"Wiki","url":"https://wiki.example.org/"}],
+            "contexts":{"demo-europe":[{"name":"Grafana","url":"https://grafana.example.org/"}]}
+        }))
+        .unwrap();
+        press(&mut app, KeyCode::Char('L'));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Links {
+                tab: crate::links::Tab::Personal,
+                ..
+            })
+        ));
+        for ch in "board".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        assert!(
+            matches!(&app.modal, Some(Modal::Links { tab:crate::links::Tab::Global, query, selected:0, .. }) if query.is_empty())
+        );
+        press(&mut app, KeyCode::Right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Links {
+                tab: crate::links::Tab::Cluster,
+                ..
+            })
+        ));
+        press(&mut app, KeyCode::Right);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Links {
+                tab: crate::links::Tab::Personal,
+                ..
+            })
+        ));
+        press(&mut app, KeyCode::BackTab);
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Links {
+                tab: crate::links::Tab::Cluster,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn themes_preview_cancel_and_confirm_and_log_toggles_during_reads() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.filter = "preserved".into();
+        let target = app.target.clone();
+        app.busy = true;
+        app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(app.show_command_log);
+        assert!(app.busy && !app.cancelling && app.pending_navigation.is_none());
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.theme, crate::theme::Theme::Light);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.theme, crate::theme::Theme::Dark);
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.theme, crate::theme::Theme::Gruvbox);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.theme, crate::theme::Theme::Gruvbox);
+        assert_eq!(app.filter, "preserved");
+        assert_eq!(app.target.context, target.context);
+        assert_eq!(app.target.namespace, target.namespace);
+        app.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(!app.show_command_log);
+    }
+
+    #[test]
+    fn utility_action_works_in_an_empty_pod_list_and_requires_explicit_creation() {
+        let mut app = App::new(None, true, Some("tools".into()));
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('3'));
+        app.rows.clear();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(
+            matches!(&app.modal, Some(Modal::Actions { items, .. }) if items.iter().any(|(_, action)| matches!(action, QuickAction::Utility)))
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Some(Modal::Text { .. })));
+        assert!(app.pending_session.is_none());
+        press(&mut app, KeyCode::Esc);
+        app.demo = false;
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.modal, Some(Modal::Session { editor }) if editor.title() == "CREATE UTILITY POD" && editor.fields[0].value == "tools")
+        );
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.modal, Some(Modal::Session { editor }) if editor.error.contains("RUN"))
+        );
+        assert!(app.pending_session.is_none() && !app.busy);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn ssh_destination_confirms_selection_or_uses_manual_ip_during_a_read() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('2'));
+        app.demo = false;
+        let uid = app.current().unwrap().uid.clone();
+        app.ssh_config = serde_json::from_value(serde_json::json!({"contexts":{
+            "demo-europe":{"transport":"ssh"}
+        }}))
+        .unwrap();
+        app.busy = true;
+        press(&mut app, KeyCode::Char('s'));
+        assert!(
+            matches!(&app.modal, Some(Modal::SshConnect { resource:Some(resource), manual:false, .. }) if resource.uid == uid)
+        );
+        press(&mut app, KeyCode::Tab);
+        for ch in "192.0.2.50".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let plan = app.pending_ssh.as_ref().unwrap();
+        assert!(plan.manual_target && plan.address.to_string() == "192.0.2.50");
+        assert!(app.modal.is_none() && app.ssh_route.is_none());
+        assert!(app.busy && !app.cancelling);
+    }
+
+    #[test]
+    fn manual_ssh_handles_empty_node_inventory_and_rejects_stale_context() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('2'));
+        app.demo = false;
+        app.rows.clear();
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::SshConnect {
+                resource: None,
+                manual: true,
+                ..
+            })
+        ));
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(&app.modal, Some(Modal::SshConnect { error, .. }) if !error.is_empty()));
+        for ch in "192.0.2.50".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.target.context = "different-context".into();
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.modal, Some(Modal::SshConnect { error, .. }) if error.contains("Context changed"))
+        );
+        assert!(app.pending_ssh.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn fresh_ssh_node_retains_the_requested_remote_command() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('2'));
+        let node = app.current().unwrap().clone();
+        let route = serde_json::from_value(serde_json::json!({"transport":"ssh"})).unwrap();
+        app.ssh_route = Some((app.target.context.clone(), route, Some("ls /tmp".into())));
+        app.complete(Ok(Reply {
+            response: Response::SshNode(Box::new(node.clone())),
+            warnings: vec![],
+        }));
+        let plan = app.pending_ssh.as_ref().unwrap();
+        assert_eq!(plan.node, node.name);
+        assert_eq!(plan.remote_command.as_deref(), Some("ls /tmp"));
         assert!(app.terminals.is_empty());
     }
 

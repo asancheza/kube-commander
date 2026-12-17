@@ -15,27 +15,84 @@ use crate::{
     model::Kind,
 };
 
-const BG: Color = Color::Rgb(13, 17, 26);
-const PANEL: Color = Color::Rgb(20, 27, 40);
-const BORDER: Color = Color::Rgb(51, 65, 85);
-const TEXT: Color = Color::Rgb(220, 229, 244);
-const MUTED: Color = Color::Rgb(140, 157, 181);
-const ACCENT: Color = Color::Rgb(89, 217, 220);
-const ORANGE: Color = Color::Rgb(255, 190, 100);
+const BG: Color = crate::theme::BASE[0];
+const PANEL: Color = crate::theme::BASE[1];
+const BORDER: Color = crate::theme::BASE[2];
+const TEXT: Color = crate::theme::BASE[3];
+const MUTED: Color = crate::theme::BASE[4];
+const ACCENT: Color = crate::theme::BASE[5];
+const ORANGE: Color = crate::theme::BASE[6];
 
-const LAYOUT: [Constraint; 6] = [
-    Constraint::Length(3),
-    Constraint::Length(3),
-    Constraint::Length(3),
-    Constraint::Min(4),
-    Constraint::Length(2),
-    Constraint::Length(1),
-];
+fn layout(busy: bool) -> [Constraint; 6] {
+    [
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Min(4),
+        Constraint::Length(if busy { 2 } else { 1 }),
+        Constraint::Length(1),
+    ]
+}
 
-pub fn ssh_size(width: u16, height: u16) -> (u16, u16) {
-    let parts = Layout::vertical(LAYOUT).split(Rect::new(0, 0, width, height));
-    let area = block("").inner(dock_parts(parts[3])[1]);
+pub fn ssh_size(width: u16, height: u16, busy: bool, show_log: bool) -> (u16, u16) {
+    let parts = Layout::vertical(layout(busy)).split(Rect::new(0, 0, width, height));
+    let area = block("").inner(dock_parts(log_parts(parts[3], show_log)[0])[1]);
     (area.width.max(1), area.height.saturating_sub(1).max(1))
+}
+
+fn log_parts(area: Rect, visible: bool) -> [Rect; 2] {
+    let height = if visible {
+        6.min(area.height.saturating_sub(4))
+    } else {
+        0
+    };
+    let parts = Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).split(area);
+    [parts[0], parts[1]]
+}
+
+fn draw_command_log(frame: &mut Frame, app: &App, area: Rect) {
+    let records = app.command_log.records();
+    let lines = if records.is_empty() {
+        vec![Line::from(
+            "No commands yet. Output and shell input are not recorded.",
+        )]
+    } else {
+        records
+            .iter()
+            .skip(
+                records
+                    .len()
+                    .saturating_sub(area.height.saturating_sub(2) as usize),
+            )
+            .map(|record| {
+                let seconds = record.time % 86400;
+                Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "{:02}:{:02}:{:02} {} {:.2}s ",
+                            seconds / 3600,
+                            seconds / 60 % 60,
+                            seconds % 60,
+                            record.outcome,
+                            record.elapsed().as_secs_f64()
+                        ),
+                        Style::default().fg(if matches!(record.outcome, "RUN" | "OK") {
+                            MUTED
+                        } else {
+                            ORANGE
+                        }),
+                    ),
+                    Span::raw(record.command.clone()),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines).block(block(
+            " COMMAND LOG · UTC · Ctrl+L hide · last 100 · no output ",
+        )),
+        area,
+    );
 }
 
 fn dock_parts(area: Rect) -> [Rect; 2] {
@@ -54,6 +111,37 @@ fn block(title: impl Into<Line<'static>>) -> Block<'static> {
         .style(Style::default().bg(PANEL).fg(TEXT))
 }
 
+fn focused_block(title: impl Into<String>, focused: bool) -> Block<'static> {
+    let title = title.into();
+    let style = if focused {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(BORDER)
+    };
+    block(if focused {
+        format!(" ACTIVE · {title}")
+    } else {
+        title
+    })
+    .border_style(style)
+    .title_style(if focused {
+        style
+    } else {
+        Style::default().fg(MUTED)
+    })
+}
+
+fn selection_style(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .bg(Color::Rgb(34, 59, 76))
+            .fg(TEXT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().bg(PANEL).fg(MUTED)
+    }
+}
+
 fn popup(area: Rect, width: u16, height: u16) -> Rect {
     let width = width.min(area.width.saturating_sub(2));
     let height = height.min(area.height.saturating_sub(2));
@@ -67,6 +155,55 @@ fn popup(area: Rect, width: u16, height: u16) -> Rect {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
+    draw_area(frame, app, area, true, false);
+}
+
+pub fn pane_areas(area: Rect) -> [Rect; 2] {
+    let parts =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
+    [parts[0], parts[1]]
+}
+
+pub fn draw_split(frame: &mut Frame, left: &App, right: &App, active: usize) {
+    let areas = pane_areas(frame.area());
+    for index in [1 - active, active] {
+        let app = if index == 0 { left } else { right };
+        let area = areas[index];
+        let focused = index == active;
+        frame.render_widget(
+            Paragraph::new(format!(
+                " {} {} · F11 switch pane · F12 unsplit",
+                if focused { "ACTIVE" } else { "      " },
+                if index == 0 { "LEFT" } else { "RIGHT" },
+            ))
+            .style(
+                Style::default()
+                    .fg(if focused { ACCENT } else { MUTED })
+                    .bg(PANEL),
+            ),
+            Rect::new(area.x, area.y, area.width, area.height.min(1)),
+        );
+        app.theme.apply(
+            frame,
+            Rect::new(area.x, area.y, area.width, area.height.min(1)),
+            None,
+        );
+        draw_area(
+            frame,
+            app,
+            Rect::new(
+                area.x,
+                area.y.saturating_add(1),
+                area.width,
+                area.height.saturating_sub(1),
+            ),
+            focused,
+            true,
+        );
+    }
+}
+
+fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: bool) {
     frame.render_widget(
         Block::default().style(Style::default().bg(BG).fg(TEXT)),
         area,
@@ -81,9 +218,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
             .style(Style::default().fg(ACCENT)),
             area,
         );
+        app.theme.apply(frame, area, None);
         return;
     }
-    let parts = Layout::vertical(LAYOUT).split(area);
+    let parts = Layout::vertical(layout(app.busy)).split(area);
     let mode = if app.demo {
         "  OFFLINE DEMO"
     } else {
@@ -116,37 +254,77 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_widget(
         Paragraph::new(format!(
             " {}",
-            if app.target.context.is_empty() {
+            if app.view == View::Repos {
+                app.repos
+                    .root
+                    .to_str()
+                    .unwrap_or("Non-UTF-8 repository folder")
+            } else if app.target.context.is_empty() {
                 "Select a context…"
             } else {
                 &app.target.context
             }
         ))
-        .block(block(" c  CONTEXT "))
+        .block(block(if app.view == View::Repos {
+            " REPOSITORY FOLDER "
+        } else {
+            " c  CONTEXT "
+        }))
         .style(Style::default().fg(ACCENT)),
         target[0],
     );
     frame.render_widget(
         Paragraph::new(format!(
             " {}",
-            app.target
-                .namespace
-                .as_deref()
-                .unwrap_or("* all namespaces")
+            if app.view == View::Repos {
+                app.repos
+                    .directory
+                    .to_str()
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or("/")
+            } else {
+                app.target
+                    .namespace
+                    .as_deref()
+                    .unwrap_or("* all namespaces")
+            }
         ))
-        .block(block(" n  NAMESPACE ")),
+        .block(block(if app.view == View::Repos {
+            " REPOSITORY DIRECTORY "
+        } else {
+            " n  NAMESPACE "
+        })),
         target[1],
     );
-    let tabs = [
-        "1 overview",
-        "2 nodes",
-        "3 pods",
-        "4 deploy",
-        "5 ns",
-        "6 metrics",
-        "7 quotas",
-        "8 Argo",
-    ];
+    let tabs = if target[0].width + target[1].width < 130 {
+        [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "0 network",
+            "f repos",
+        ]
+    } else {
+        [
+            "1 overview",
+            "2 nodes",
+            "3 pods",
+            "4 deploy",
+            "5 ns",
+            "6 metrics",
+            "7 quotas",
+            "8 argo",
+            "9 explorer",
+            "0 network",
+            "f repos",
+        ]
+    };
     frame.render_widget(
         Tabs::new(tabs)
             .select(app.tab_index())
@@ -165,11 +343,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
             ),
         parts[2],
     );
+    let logs = log_parts(parts[3], app.show_command_log);
+    if app.show_command_log {
+        draw_command_log(frame, app, logs[1]);
+    }
+    let terminal_screen =
+        (!app.terminals.is_empty()).then(|| terminal_screen_area(dock_parts(logs[0])[1]));
     let body = if app.terminals.is_empty() {
-        parts[3]
+        logs[0]
     } else {
-        let panes = dock_parts(parts[3]);
-        draw_terminal_dock(frame, app, panes[1]);
+        let panes = dock_parts(logs[0]);
+        draw_terminal_dock(frame, app, panes[1], focused);
         panes[0]
     };
     let body = if app.view == View::Resources && app.kind == Kind::Argo {
@@ -199,9 +383,28 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_overview(frame, app, body);
     } else if app.view == View::Metrics {
         draw_metrics(frame, app, body);
+    } else if app.view == View::Repos {
+        draw_repos(
+            frame,
+            app,
+            body,
+            focused && !app.terminal_focused && app.modal.is_none(),
+        );
     } else {
-        let panes = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(body);
+        let list_focused =
+            focused && !app.terminal_focused && !app.inspector_focused && app.modal.is_none();
+        let inspector_focused =
+            focused && !app.terminal_focused && app.inspector_focused && app.modal.is_none();
+        let panes = Layout::horizontal(if compact {
+            if app.inspector_focused {
+                [Constraint::Percentage(0), Constraint::Percentage(100)]
+            } else {
+                [Constraint::Percentage(100), Constraint::Percentage(0)]
+            }
+        } else {
+            [Constraint::Percentage(58), Constraint::Percentage(42)]
+        })
+        .split(body);
         let visible = app.visible();
         let rows = visible.iter().map(|resource| {
             let color = match resource.status.as_str() {
@@ -229,6 +432,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     },
                     Style::default().fg(ACCENT),
                 ));
+            } else if app.kind == Kind::Network {
+                cells.push(Line::from(resource.summary.clone()));
             } else if app.kind == Kind::Argo {
                 cells.push(Line::from(
                     resource.raw["kind"]
@@ -246,7 +451,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         };
         let title = format!(
             " {}  {}/{} {} {}",
-            app.kind.resource().to_uppercase(),
+            if app.kind == Kind::Custom {
+                app.custom_type.label()
+            } else if app.kind == Kind::Network {
+                format!("NETWORK · b {}", app.network_filter.label())
+            } else {
+                app.kind.resource().to_uppercase()
+            },
             visible.len(),
             app.rows.len(),
             if app.preserving_rows {
@@ -266,6 +477,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     Constraint::Length(15),
                 ],
                 vec![" NAME", "STATUS", "INTERNAL IP"],
+            )
+        } else if app.kind == Kind::Network {
+            (
+                vec![
+                    Constraint::Percentage(35),
+                    Constraint::Percentage(20),
+                    Constraint::Percentage(45),
+                ],
+                vec![" NAME / NAMESPACE", "STATUS", "TYPE / HOST / ENDPOINT"],
             )
         } else if app.kind == Kind::Argo {
             (
@@ -288,15 +508,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     .style(Style::default().fg(MUTED))
                     .bottom_margin(1),
             )
-            .block(block(title))
+            .block(focused_block(title, list_focused))
             .column_spacing(1)
-            .row_highlight_style(
-                Style::default()
-                    .bg(Color::Rgb(34, 59, 76))
-                    .fg(TEXT)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("▎ ");
+            .row_highlight_style(selection_style(list_focused))
+            .highlight_symbol(if list_focused { "▎ " } else { "  " });
         let mut state =
             TableState::default().with_selected((!visible.is_empty()).then_some(app.selected));
         frame.render_stateful_widget(table, panes[0], &mut state);
@@ -323,7 +538,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
             );
         }
         let details = inspector_lines(app);
-        let mode = if app.inspector_raw {
+        let mode = if app.inspector_relations {
+            "RELATIONS"
+        } else if app.inspector_raw {
             "JSON"
         } else {
             "DESCRIBE"
@@ -336,16 +553,14 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(
             Paragraph::new(details)
                 .block(
-                    block(format!(" {mode} · v toggle · {focus} "))
-                        .title_bottom(Line::styled(
-                            " PgUp/PgDn scroll · F3 full JSON ",
-                            Style::default().fg(MUTED),
-                        ))
-                        .border_style(Style::default().fg(if app.inspector_focused {
-                            ACCENT
-                        } else {
-                            BORDER
-                        })),
+                    focused_block(
+                        format!(" {mode} · v toggle · o relations · {focus} "),
+                        inspector_focused,
+                    )
+                    .title_bottom(Line::styled(
+                        " PgUp/PgDn scroll · F3 full JSON ",
+                        Style::default().fg(MUTED),
+                    )),
                 )
                 .wrap(Wrap { trim: false })
                 .scroll((app.details_scroll, 0)),
@@ -369,18 +584,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .as_ref()
         .filter(|notice| notice.at.elapsed().as_secs() < 4);
     let status = if let Some(session) = app.terminal().filter(|_| app.terminal_focused) {
-        let label = if matches!(&session.origin, crate::ssh_terminal::Origin::Ssh(_)) {
-            "SSH"
-        } else {
-            "Shell"
-        };
+        let label = session.origin.label();
         if let Some(error) = &session.error {
             format!(" {label} error: {error}")
         } else if let Some(code) = session.exit_code {
             format!(" {label} exited with status {code} · Ctrl+] close tab")
         } else {
             format!(
-                " {} · commands run with your permissions",
+                " {} · {} · commands run with your permissions",
+                session.state(),
                 session.origin.title()
             )
         }
@@ -408,21 +620,31 @@ pub fn draw(frame: &mut Frame, app: &App) {
         );
     }
     let hints = if app.terminal_focused && !app.terminals.is_empty() {
-        " F7 resources   F8 new tab   Ctrl+PgUp/PgDn tabs   Ctrl+C interrupt   Ctrl+] close"
+        " F7 resources   F8 shell   F9 sessions   Ctrl+PgUp/PgDn tabs   Ctrl+C interrupt   Ctrl+] stop/close"
     } else if app.busy && !app.mutating {
-        " 1–8 switch view   c context   Esc cancel read"
+        if app.kind == Kind::Network && app.view == View::Resources {
+            " b type   / text filter   1–9 / 0 network   c context   Esc cancel read"
+        } else {
+            " 1–9 / 0 network   c context   Esc cancel read"
+        }
     } else if app.view == View::Overview {
         " ↑↓ warnings   Enter detail   i components   F3 snapshot   6 metrics"
+    } else if app.view == View::Repos {
+        " Enter open   Backspace parent   e editor   d diff   Space Git/PR   / filter"
     } else if app.view == View::Metrics {
         " t group   s sort   h range   [ ] chart   f Grafana   Enter snapshot"
     } else {
         match app.kind {
-            Kind::Nodes => " Space actions   s SSH   d drain   x cordon   u uncordon",
-            Kind::Pods => " Space actions   l logs   Enter details",
+            Kind::Nodes => " Space actions   s SSH   S command   d drain   x cordon   u uncordon",
+            Kind::Pods => " Space actions   l logs   e exec   p forward",
             Kind::Deployments => " Space actions   R restart   Enter details",
             Kind::Namespaces => " Enter use namespace   a all namespaces",
             Kind::ResourceQuotas => " e edit quota   Space actions   Enter details",
             Kind::Argo => " / filter type / OutOfSync / phase   i API sources   Enter JSON",
+            Kind::Custom => {
+                " b type (Jobs/CronJobs/storage/CRDs)   Enter browse CRD   Space actions"
+            }
+            Kind::Network => " b type   / hostname/text   o route/backend trace   i API sources",
         }
     };
     frame.render_widget(
@@ -430,7 +652,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             hints.to_string()
         } else {
             format!(
-                " F7 shell{hints}{}   r refresh   ? help   q quit",
+                " F7 shell   F9 sessions   L links   T theme   Ctrl+L log{hints}{}   r refresh   ? help   q quit",
                 if app.view == View::Resources {
                     "   y copy   Y ref   : copy kubectl"
                 } else {
@@ -441,22 +663,39 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .style(Style::default().fg(ACCENT).bg(PANEL)),
         parts[5],
     );
-    if let Some(modal) = &app.modal {
-        draw_modal(frame, app, modal);
+    app.theme.apply(frame, area, terminal_screen);
+    if focused && let Some(modal) = &app.modal {
+        draw_modal(frame, app, modal, area);
     }
 }
 
-fn draw_terminal_dock(frame: &mut Frame, app: &App, area: Rect) {
+fn terminal_screen_area(area: Rect) -> Rect {
+    let inner = block("").inner(area);
+    Rect::new(
+        inner.x,
+        (inner.y + 1).min(inner.bottom()),
+        inner.width,
+        inner.height.saturating_sub(1),
+    )
+}
+
+fn draw_terminal_dock(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
     let Some(session) = app.terminal() else {
         return;
     };
     let forwarding =
         matches!(&session.origin,crate::ssh_terminal::Origin::Ssh(plan) if plan.forward_agent);
-    let terminal = block(" TERMINALS · F7 focus · F8 new tab ")
-        .border_style(Style::default().fg(if app.terminal_focused { ACCENT } else { BORDER }))
-        .title_bottom(Line::styled(
+    let unverified = matches!(&session.origin,crate::ssh_terminal::Origin::Ssh(plan) if plan.host_key_checking_disabled);
+    let focused = focused && app.terminal_focused && app.modal.is_none();
+    let terminal =
+        focused_block(" TERMINALS · F7 focus · F8 new tab ", focused).title_bottom(Line::styled(
             format!(
-                " {}{} ",
+                " {}{}{} ",
+                if unverified {
+                    "WARNING: host identity verification disabled · "
+                } else {
+                    ""
+                },
                 session.origin.title(),
                 if forwarding {
                     " · WARNING: agent forwarding enabled"
@@ -464,7 +703,11 @@ fn draw_terminal_dock(frame: &mut Frame, app: &App, area: Rect) {
                     ""
                 }
             ),
-            Style::default().fg(if forwarding { ORANGE } else { MUTED }),
+            Style::default().fg(if forwarding || unverified {
+                ORANGE
+            } else {
+                MUTED
+            }),
         ));
     let inner = terminal.inner(area);
     frame.render_widget(terminal, area);
@@ -477,13 +720,10 @@ fn draw_terminal_dock(frame: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .map(|(index, session)| {
             format!(
-                "{} {}",
+                "{} {} {}",
                 index + 1,
-                if matches!(&session.origin, crate::ssh_terminal::Origin::Local(_)) {
-                    "LOCAL"
-                } else {
-                    "SSH"
-                }
+                session.origin.label(),
+                session.state(),
             )
         })
         .collect::<Vec<_>>();
@@ -491,14 +731,18 @@ fn draw_terminal_dock(frame: &mut Frame, app: &App, area: Rect) {
         Tabs::new(tabs)
             .select(app.terminal_selected)
             .style(Style::default().fg(MUTED))
-            .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            .highlight_style(if focused {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            }),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     draw_terminal_screen(
         frame,
         session.parser.screen(),
-        Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
-        app.terminal_focused && app.modal.is_none(),
+        terminal_screen_area(area),
+        focused,
     );
 }
 
@@ -1148,14 +1392,400 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
+fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
     let area = match modal {
-        Modal::Confirm { .. } => popup(frame.area(), 90, 18),
-        Modal::Actions { .. } => popup(frame.area(), 52, 10),
-        _ => popup(frame.area(), 110, frame.area().height.saturating_sub(6)),
+        Modal::Themes { .. } => popup(bounds, 62, 9),
+        Modal::Session { .. } => popup(bounds, 110, bounds.height.saturating_sub(2)),
+        Modal::Confirm { .. } => popup(bounds, 90, 18),
+        Modal::Actions { items, .. }
+            if items
+                .iter()
+                .any(|(_, action)| matches!(action, crate::app::QuickAction::NetworkFilter(_))) =>
+        {
+            popup(bounds, 64, items.len() as u16 + 2)
+        }
+        Modal::Actions { items, .. } => popup(bounds, 64, items.len() as u16 + 2),
+        _ => popup(bounds, 110, bounds.height.saturating_sub(6)),
     };
     frame.render_widget(Clear, area);
     match modal {
+        Modal::Themes { selected, .. } => {
+            let items = crate::theme::Theme::ALL
+                .iter()
+                .map(|theme| ListItem::new(theme.label()))
+                .collect::<Vec<_>>();
+            frame.render_stateful_widget(
+                List::new(items)
+                    .block(
+                        block(" THEME · live preview ")
+                            .title_bottom(" arrows preview · Enter keep · Esc revert "),
+                    )
+                    .highlight_style(selection_style(true))
+                    .highlight_symbol(" > "),
+                area,
+                &mut ListState::default().with_selected(Some(*selected)),
+            );
+        }
+        Modal::SshConnect {
+            context,
+            resource,
+            manual,
+            input,
+            error,
+        } => {
+            let parts = Layout::vertical([
+                Constraint::Length(6),
+                Constraint::Length(3),
+                Constraint::Min(2),
+            ])
+            .split(area);
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Context: {context}\nSelected Node: {}\nMode: {}\nTab / Left / Right changes the destination mode.",
+                    resource.as_ref().map(|node| node.name.as_str()).unwrap_or("(none)"),
+                    if *manual { "MANUAL IP · no Kubernetes identity check" } else { "SELECTED NODE · UID and InternalIP rechecked" },
+                )).wrap(Wrap { trim: false }).block(focused_block(" SSH DESTINATION ", true)),
+                parts[0],
+            );
+            frame.render_widget(
+                Paragraph::new(if *manual {
+                    input.as_str()
+                } else {
+                    "Use the selected Node above"
+                })
+                .block(block(if *manual {
+                    " ENTER IPv4 / IPv6 ADDRESS "
+                } else {
+                    " CONFIRM SELECTED NODE "
+                })),
+                parts[1],
+            );
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{error}\nCtrl+S connect · Ctrl+U clear IP · Esc cancel\nManual IP works without Node registration or Kubernetes API access; uses this context's configured SSH route and your permissions."
+                )).wrap(Wrap { trim: false }).style(Style::default().fg(ORANGE)),
+                parts[2],
+            );
+        }
+        Modal::Links {
+            items,
+            tab,
+            query,
+            selected,
+            notice,
+        } => {
+            let parts = Layout::vertical([
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(2),
+                Constraint::Length(5),
+            ])
+            .split(area);
+            frame.render_widget(
+                Paragraph::new(format!("Context: {} · filter: {query}", app.target.context))
+                    .block(focused_block(" LINKS ", true)),
+                parts[0],
+            );
+            frame.render_widget(
+                Tabs::new(crate::links::Tab::ALL.map(|tab| {
+                    format!(
+                        "{} ({})",
+                        tab.label(),
+                        items.iter().filter(|link| tab.contains(link)).count()
+                    )
+                }))
+                .select(tab.index())
+                .style(Style::default().fg(MUTED))
+                .highlight_style(selection_style(true)),
+                parts[1],
+            );
+            let visible = items
+                .iter()
+                .filter(|link| tab.contains(link) && link.matches(query))
+                .collect::<Vec<_>>();
+            if visible.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(if !items.iter().any(|link| tab.contains(link)) {
+                        "This tab has no links. Switch with Tab / Left / Right. Add personal/global bookmarks to links.json; cluster links come from contexts and loaded HTTPProxy resources in Network."
+                    } else {
+                        "No links match this filter."
+                    }).wrap(Wrap { trim: false }),
+                    parts[2],
+                );
+            } else {
+                let mut state = ListState::default().with_selected(Some(*selected));
+                frame.render_stateful_widget(
+                    List::new(visible.iter().map(|link| {
+                        ListItem::new(vec![
+                            Line::from(format!("{} · {}", link.scope, link.name)),
+                            Line::styled(link.url.clone(), Style::default().fg(MUTED)),
+                        ])
+                    }))
+                    .highlight_style(selection_style(true))
+                    .highlight_symbol(" > "),
+                    parts[2],
+                    &mut state,
+                );
+            }
+            frame.render_widget(
+                Paragraph::new(format!("{notice}\nTab / ←→ category · type to filter · ↑↓ select · Enter open · Esc close\nBrowser authentication uses your existing browser session."))
+                    .wrap(Wrap { trim: false }).style(Style::default().fg(ACCENT)),
+                parts[3],
+            );
+        }
+        Modal::SshCommand {
+            context,
+            resource,
+            input,
+            error,
+        } => {
+            let parts = Layout::vertical([
+                Constraint::Length(6),
+                Constraint::Length(3),
+                Constraint::Min(2),
+            ])
+            .split(area);
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Context: {context}\nNode: {}\nUID: {}\nThe node identity and InternalIP are rechecked before execution.",
+                    resource.name, resource.uid,
+                ))
+                .wrap(Wrap { trim: false })
+                .block(block(" RUN REMOTE SSH COMMAND ")),
+                parts[0],
+            );
+            let offset = input
+                .chars()
+                .count()
+                .saturating_sub(parts[1].width.saturating_sub(3) as usize);
+            frame.render_widget(
+                Paragraph::new(input.as_str())
+                    .scroll((0, offset.min(u16::MAX as usize) as u16))
+                    .block(block(" COMMAND · e.g. uptime or ls /tmp ")),
+                parts[1],
+            );
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{error}\nCtrl+S execute · Ctrl+U clear · Esc cancel\nRuns with your remote login permissions; shell commands can modify the node. Output and exit status remain in the tab; Ctrl+] closes it."
+                ))
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(ORANGE)),
+                parts[2],
+            );
+        }
+        Modal::RepoForm(form) => {
+            let parts = Layout::vertical([
+                Constraint::Length(4),
+                Constraint::Min(2),
+                Constraint::Length(3),
+            ])
+            .split(area);
+            frame.render_widget(Paragraph::new(format!(
+                "{}\nRepo: {}\nExplicit action only. Commit uses staged files and Git hooks; publishing requires RUN.",
+                form.action.label(), form.browser.repo.as_ref().map(|path| path.display().to_string()).unwrap_or_default()
+            )).block(block(" REPOSITORY ACTION ")).wrap(Wrap { trim: false }), parts[0]);
+            let mut state = ListState::default().with_selected(Some(form.selected));
+            frame.render_stateful_widget(
+                List::new(
+                    form.fields
+                        .iter()
+                        .map(|(label, value)| ListItem::new(format!("{label}: {value}"))),
+                )
+                .highlight_style(Style::default().fg(ACCENT).bg(BORDER))
+                .highlight_symbol(" > "),
+                parts[1],
+                &mut state,
+            );
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "{}\nTab fields · Ctrl+S confirm · Esc cancel",
+                    form.error
+                ))
+                .style(Style::default().fg(ORANGE)),
+                parts[2],
+            );
+        }
+        Modal::Session { editor } => {
+            let parts = Layout::vertical([
+                Constraint::Length(if editor.is_utility() { 9 } else { 6 }),
+                Constraint::Min(2),
+                Constraint::Length(5),
+            ])
+            .split(area);
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Context: {}\n\n{}",
+                    editor.context,
+                    editor.explanation()
+                ))
+                .wrap(Wrap { trim: false })
+                .block(block(format!(" {} ", editor.title()))),
+                parts[0],
+            );
+            let items = editor
+                .fields
+                .iter()
+                .map(|field| {
+                    ListItem::new(vec![
+                        Line::styled(
+                            format!("{} · {}", field.label, field.hint()),
+                            Style::default().fg(MUTED),
+                        ),
+                        Line::from(format!("  {}", field.value)),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            let mut state = ListState::default().with_selected(Some(editor.selected));
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_symbol(" > ")
+                    .highlight_style(Style::default().fg(ACCENT).bg(BORDER)),
+                parts[1],
+                &mut state,
+            );
+            frame.render_widget(
+                Paragraph::new(format!("{}\nTab/Up/Down field · Left/Right choice · Ctrl+S start · Esc cancel\n{}", editor.error,
+                    if editor.is_utility() { "Creation requires RUN. exit requests deletion; interrupted cleanup may leave the pod." }
+                    else { "F9 lists sessions · Ctrl+] stops/closes the focused session" }))
+                    .wrap(Wrap { trim: false }).style(Style::default().fg(ORANGE)).block(block(" EXPLICIT SESSION START ")),
+                parts[2],
+            );
+        }
+        Modal::Sessions { selected } => {
+            let items = if app.terminals.is_empty() {
+                vec![ListItem::new(
+                    "No sessions. e in Pods opens exec; p opens port-forward; F8 opens a local shell.",
+                )]
+            } else {
+                app.terminals
+                    .iter()
+                    .map(|session| {
+                        ListItem::new(vec![
+                            Line::styled(
+                                format!("{} · {}", session.origin.label(), session.state()),
+                                Style::default().fg(ACCENT),
+                            ),
+                            Line::from(session.origin.title()),
+                        ])
+                    })
+                    .collect()
+            };
+            let mut state = ListState::default().with_selected(Some(*selected));
+            frame.render_stateful_widget(
+                List::new(items)
+                    .block(block(
+                        " SESSIONS · Enter focus · Delete stop/close · Esc back ",
+                    ))
+                    .highlight_symbol(" > ")
+                    .highlight_style(Style::default().fg(ACCENT).bg(BORDER)),
+                area,
+                &mut state,
+            );
+        }
+        Modal::Types {
+            items,
+            selected,
+            query,
+            loading,
+            error,
+        } => {
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).split(area);
+            let options = items
+                .iter()
+                .filter(|ty| ty.label().to_lowercase().contains(&query.to_lowercase()))
+                .map(|ty| {
+                    ListItem::new(format!(
+                        "{} · {}",
+                        ty.label(),
+                        if ty.namespaced {
+                            "namespaced"
+                        } else {
+                            "cluster-scoped"
+                        }
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let mut state = ListState::default().with_selected(Some(*selected));
+            frame.render_stateful_widget(
+                List::new(options)
+                    .block(block(format!(
+                        " EXPLORER · {query} · type to search · Enter select · Esc back "
+                    )))
+                    .highlight_symbol(" > ")
+                    .highlight_style(Style::default().fg(ACCENT).bg(BORDER)),
+                parts[0],
+                &mut state,
+            );
+            let notice = if *loading {
+                "Discovering API resources… You can search now. Enter can open a built-in type without waiting."
+            } else if error.is_empty() {
+                "Discovery complete. Search by kind, plural (nodepools), or API group. Listing CRD definitions is not required."
+            } else {
+                error.as_str()
+            };
+            frame.render_widget(
+                Paragraph::new(notice)
+                    .wrap(Wrap { trim: false })
+                    .block(block(if error.is_empty() {
+                        " API DISCOVERY "
+                    } else {
+                        " DISCOVERY FAILED · built-in/cached entries only "
+                    })),
+                parts[1],
+            );
+        }
+        Modal::ChangeInput {
+            resource,
+            scale,
+            input,
+            error,
+        } => {
+            frame.render_widget(
+                Paragraph::new(format!("Context: {}\nResource: {}\n\n{}\n> {input}\n\n{error}\n\nEnter review · Esc cancel",
+                    app.target.context, resource.identity(),
+                    if *scale { "Desired replicas (0 or greater):" } else { "Name for the new Job:" }))
+                    .wrap(Wrap { trim: false }).block(block(" WORKLOAD CHANGE · NOT APPLIED ")),
+                area,
+            );
+        }
+        Modal::ChangeConfirm {
+            resource,
+            review,
+            input,
+            scroll,
+            change,
+        } => {
+            let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(7)]).split(area);
+            frame.render_widget(
+                Paragraph::new(review.as_str())
+                    .wrap(Wrap { trim: false })
+                    .scroll((*scroll, 0))
+                    .block(
+                        block(
+                            if matches!(change, crate::operations::Change::Delete { .. }) {
+                                " CONFIRM DELETION · PgUp/PgDn review "
+                            } else {
+                                " CONFIRM WORKLOAD CHANGE · PgUp/PgDn review "
+                            },
+                        )
+                        .border_style(Style::default().fg(ORANGE)),
+                    ),
+                parts[0],
+            );
+            let input_width = usize::from(parts[1].width.saturating_sub(6));
+            let visible: String = input
+                .chars()
+                .skip(input.chars().count().saturating_sub(input_width))
+                .collect();
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Type exactly: {}\n> {visible}\n\nEnter confirm · Esc cancel · full identity in review",
+                    resource.identity()
+                ))
+                .block(block(" EXACT RESOURCE IDENTITY REQUIRED ")),
+                parts[1],
+            );
+        }
         Modal::QuotaEdit { resource, editor } => {
             let parts = Layout::vertical([
                 Constraint::Length(4),
@@ -1368,6 +1998,19 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             );
         }
         Modal::Actions { items, selected } => {
+            let title = if items
+                .iter()
+                .any(|(_, action)| matches!(action, crate::app::QuickAction::NetworkFilter(_)))
+            {
+                " NETWORK TYPE · loaded counts · Enter select · Esc cancel "
+            } else if items
+                .iter()
+                .any(|(_, action)| matches!(action, crate::app::QuickAction::RepoAction(_)))
+            {
+                " GIT ACTIONS · Enter form · Esc cancel "
+            } else {
+                " QUICK ACTIONS · Enter select · Esc cancel "
+            };
             let items = items
                 .iter()
                 .map(|(name, _)| ListItem::new(name.clone()))
@@ -1375,7 +2018,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             let mut state = ListState::default().with_selected(Some(*selected));
             frame.render_stateful_widget(
                 List::new(items)
-                    .block(block(" QUICK ACTIONS · Enter select · Esc cancel "))
+                    .block(block(title))
                     .highlight_style(Style::default().fg(ACCENT).bg(BORDER))
                     .highlight_symbol(" › "),
                 area,
@@ -1383,6 +2026,46 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal) {
             );
         }
     }
+    app.theme.apply(frame, area, None);
+}
+
+fn draw_repos(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
+    let panes =
+        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area);
+    let rows = app.visible();
+    let mut state = TableState::default().with_selected((!rows.is_empty()).then_some(app.selected));
+    let title = if app.repos.repo.is_some() {
+        " FILES · Enter open · e editor "
+    } else {
+        " LOCAL GIT REPOSITORIES · Enter open "
+    };
+    frame.render_stateful_widget(
+        Table::new(
+            rows.iter().map(|row| {
+                Row::new([
+                    crate::model::clean(&row.name),
+                    row.status.clone(),
+                    row.summary.clone(),
+                ])
+            }),
+            [
+                Constraint::Percentage(50),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+            ],
+        )
+        .header(Row::new(["NAME", "TYPE", "DETAILS"]).style(Style::default().fg(MUTED)))
+        .block(focused_block(format!("{title} / {}", app.filter), focused))
+        .row_highlight_style(selection_style(focused))
+        .highlight_symbol(if focused { " > " } else { "   " }),
+        panes[0],
+        &mut state,
+    );
+    frame.render_widget(Paragraph::new(format!(
+                "{}\n\n{}\n\nEnter: preview UTF-8 file\nSpace: create file, stage, branch, commit, push, PR\nNothing is published automatically.",
+                app.repos.repo.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| app.repos.root.display().to_string()),
+                app.repo_details
+            )).block(block(" GIT STATUS · i full report ")).wrap(Wrap { trim: false }).scroll((app.details_scroll, 0)), panes[1]);
 }
 
 fn json_lines(source: &str) -> Vec<Line<'static>> {
@@ -1477,6 +2160,24 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
             Line::from("F3     full JSON"),
         ];
     };
+    if app.inspector_relations {
+        let body = app
+            .relations
+            .as_ref()
+            .filter(|(context, uid, _)| context == &app.target.context && uid == &resource.uid)
+            .map(|(_, _, body)| body.as_str())
+            .unwrap_or(if app.busy {
+                "Loading relationships..."
+            } else if app.failed {
+                "Relationships unavailable. Press ! for the error; o retries."
+            } else {
+                "Press o to load relationships for this resource. Queries run only on request."
+            });
+        return body
+            .lines()
+            .map(|line| Line::from(line.to_owned()))
+            .collect();
+    }
     if app.inspector_raw {
         return json_lines(&serde_json::to_string_pretty(&resource.raw).expect("JSON value"));
     }
@@ -1524,6 +2225,263 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn resource_and_inspector_borders_follow_keyboard_focus_without_losing_selection() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('2')));
+        let uid = app.current().unwrap().uid.clone();
+        let area = Rect::new(0, 0, 150, 45);
+        let parts = Layout::vertical(layout(false)).split(area);
+        let panes = Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(parts[3]);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        for (key, inspector) in [
+            (KeyCode::Left, false),
+            (KeyCode::Right, true),
+            (KeyCode::Left, false),
+        ] {
+            app.key(KeyEvent::from(key));
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(
+                buffer[(panes[0].x, panes[0].y)].fg,
+                if inspector { BORDER } else { ACCENT }
+            );
+            assert_eq!(
+                buffer[(panes[1].x, panes[1].y)].fg,
+                if inspector { ACCENT } else { BORDER }
+            );
+            assert_eq!(
+                buffer[(panes[0].x + 3, panes[0].y + 3)].fg,
+                if inspector { MUTED } else { TEXT }
+            );
+            assert_eq!(app.current().unwrap().uid, uid);
+        }
+    }
+
+    #[test]
+    fn ssh_command_form_shows_the_pinned_node_and_explicit_execution_key() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('2')));
+        let node = app.current().unwrap().name.clone();
+        app.demo = false;
+        app.key(KeyEvent::from(KeyCode::Char('S')));
+        for ch in "ls /tmp".chars() {
+            app.key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        for width in [65, 130] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let text = (0..40)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|position| terminal.backend().buffer()[position].symbol())
+                .collect::<String>();
+            for expected in [
+                "RUN REMOTE SSH COMMAND",
+                "demo-europe",
+                &node,
+                "ls /tmp",
+                "Ctrl+S execute",
+            ] {
+                assert!(
+                    text.contains(expected),
+                    "Missing {expected} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn links_menu_renders_global_and_cluster_urls_with_local_filtering() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.links_config = serde_json::from_value(serde_json::json!({
+            "global":[{"name":"Wiki","url":"https://wiki.example.org/"}],
+            "contexts":{"demo-europe":[{"name":"Grafana","url":"https://grafana.example.org/"}]}
+        }))
+        .unwrap();
+        app.key(KeyEvent::from(KeyCode::Char('L')));
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = (0..40)
+            .flat_map(|y| (0..130).map(move |x| (x, y)))
+            .map(|position| terminal.backend().buffer()[position].symbol())
+            .collect::<String>();
+        for expected in [
+            "GLOBAL · Wiki",
+            "Personal (0)",
+            "Global (1)",
+            "Cluster (1)",
+            "https://wiki.example.org/",
+            "Enter open",
+        ] {
+            assert!(text.contains(expected), "Missing {expected}");
+        }
+        assert!(!text.contains("CLUSTER · Grafana"));
+        app.key(KeyEvent::from(KeyCode::Tab));
+        for ch in "grafana".chars() {
+            app.key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = (0..40)
+            .flat_map(|y| (0..130).map(move |x| (x, y)))
+            .map(|position| terminal.backend().buffer()[position].symbol())
+            .collect::<String>();
+        assert!(!text.contains("GLOBAL · Wiki"));
+        assert!(text.contains("CLUSTER · Grafana"));
+    }
+
+    #[test]
+    fn ssh_destination_displays_selected_node_and_manual_ip_mode() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('2')));
+        let name = app.current().unwrap().name.clone();
+        app.demo = false;
+        app.key(KeyEvent::from(KeyCode::Char('s')));
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = (0..40)
+            .flat_map(|y| (0..130).map(move |x| (x, y)))
+            .map(|position| terminal.backend().buffer()[position].symbol())
+            .collect::<String>();
+        assert!(text.contains(&name) && text.contains("CONFIRM SELECTED NODE"));
+        app.key(KeyEvent::from(KeyCode::Tab));
+        for ch in "192.0.2.50".chars() {
+            app.key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = (0..40)
+            .flat_map(|y| (0..130).map(move |x| (x, y)))
+            .map(|position| terminal.backend().buffer()[position].symbol())
+            .collect::<String>();
+        for expected in [
+            "MANUAL IP",
+            "192.0.2.50",
+            "Ctrl+S connect",
+            "without Node registration",
+        ] {
+            assert!(text.contains(expected), "Missing {expected}");
+        }
+    }
+
+    #[test]
+    fn split_renders_nodes_and_pods_with_modal_confined_to_active_pane() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut left = App::new(None, true, None);
+        left.start(Some("demo-europe".into()));
+        left.key(KeyEvent::from(KeyCode::Char('2')));
+        let mut right = App::new(None, true, None);
+        right.start(Some("demo-europe".into()));
+        right.key(KeyEvent::from(KeyCode::Char('3')));
+        for width in [130, 160] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal
+                .draw(|frame| draw_split(frame, &left, &right, 1))
+                .unwrap();
+            let areas = pane_areas(Rect::new(0, 0, width, 40));
+            let pane_text = |index: usize| {
+                let area = areas[index];
+                (0..40)
+                    .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+                    .map(|position| terminal.backend().buffer()[position].symbol())
+                    .collect::<String>()
+            };
+            assert!(pane_text(0).contains("NODES"));
+            assert!(pane_text(1).contains("PODS"));
+            assert!(pane_text(1).contains("ACTIVE RIGHT"));
+            assert_eq!(terminal.backend().buffer()[(areas[0].x, 8)].fg, BORDER);
+            assert_eq!(terminal.backend().buffer()[(areas[1].x, 8)].fg, ACCENT);
+            right.modal = Some(Modal::Text {
+                title: "Only right modal".into(),
+                body: "Right details".into(),
+                scroll: 0,
+            });
+            terminal
+                .draw(|frame| draw_split(frame, &left, &right, 1))
+                .unwrap();
+            let left_text = (0..40)
+                .flat_map(|y| (0..areas[0].width).map(move |x| (x, y)))
+                .map(|position| terminal.backend().buffer()[position].symbol())
+                .collect::<String>();
+            assert!(left_text.contains("NODES"));
+            assert!(!left_text.contains("Right details"));
+            right.modal = None;
+        }
+    }
+
+    #[test]
+    fn compact_layout_removes_header_tab_and_idle_status_spacers() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('2')));
+        for busy in [false, true] {
+            app.busy = busy;
+            let mut terminal = Terminal::new(TestBackend::new(150, 45)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let line = |row| {
+                (0..150)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            };
+            assert!(line(0).contains("KUBE COMMANDER"));
+            assert!(line(1).contains('─'));
+            assert!(line(5).contains("2 nodes"));
+            assert!(line(6).contains('─'));
+            assert!(line(7).contains("NODES"));
+            assert!(!line(if busy { 42 } else { 43 }).trim().is_empty());
+            assert!(line(44).contains("F7 shell"));
+            if busy {
+                assert!(
+                    !line(43).trim().is_empty(),
+                    "Loading progress row must remain visible"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn network_tab_renders_hostnames_and_remains_visible_on_narrow_terminals() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(KeyEvent::from(KeyCode::Char('0')));
+        app.filter = "api.example.invalid".into();
+        for width in [65, 150] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 45)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text = (0..45)
+                .map(|row| {
+                    (0..width)
+                        .map(|column| buffer[(column, row)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("0 network"),
+                "Network tab missing at width {width}"
+            );
+            assert!(text.contains("NETWORK"));
+            if width == 150 {
+                assert!(
+                    text.contains("api.example.invalid"),
+                    "Hostname missing:\n{text}"
+                );
+                assert!(text.contains("NETWORK CONFIGURATION"));
+            }
+        }
+    }
+
+    #[test]
     fn argo_tab_shows_types_sync_health_and_discovery_without_querying_a_cluster() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = App::new(None, true, None);
@@ -1542,7 +2500,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "8 Argo",
+            "8 argo",
             "applications: 2",
             "applicationsets: 1",
             "workflows: 1",
@@ -1609,7 +2567,8 @@ mod tests {
             .unwrap();
         assert_eq!(terminal.backend().buffer()[(3, 0)].symbol(), " ");
         assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), " ");
-        assert_eq!(ssh_size(132, 50), (130, 16));
+        assert_eq!(ssh_size(132, 50, false, false), (130, 17));
+        assert_eq!(ssh_size(132, 50, true, false), (130, 17));
     }
 
     #[test]
@@ -1762,5 +2721,61 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert_ne!(first, animated);
+    }
+    #[test]
+    fn theme_picker_and_log_render_in_every_palette_and_small_panes() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.command_log
+            .start_description("kubectl --context=demo-europe get pods".into())
+            .finish(true);
+        app.show_command_log = true;
+        for theme in crate::theme::Theme::ALL {
+            app.theme = theme;
+            for (width, height) in [(65, 18), (130, 45)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, &app)).unwrap();
+                let text = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                assert!(text.contains("COMMAND LOG"));
+                assert!(text.contains("kubectl --context=demo-europe"));
+                assert!(text.contains("OK"));
+                app.modal = Some(Modal::Themes {
+                    selected: 1,
+                    original: theme,
+                });
+                terminal.draw(|frame| draw(frame, &app)).unwrap();
+                let text = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                for expected in ["THEME", "Dark", "Light", "Dracula", "Gruvbox", "Esc revert"] {
+                    assert!(
+                        text.contains(expected),
+                        "Missing {expected} at {width}x{height}"
+                    );
+                }
+                app.modal = None;
+            }
+        }
+        for busy in [false, true] {
+            for visible in [false, true] {
+                let body = Layout::vertical(layout(busy)).split(Rect::new(0, 0, 65, 40))[3];
+                let screen = terminal_screen_area(dock_parts(log_parts(body, visible)[0])[1]);
+                assert_eq!(
+                    ssh_size(65, 40, busy, visible),
+                    (screen.width, screen.height)
+                );
+            }
+        }
+        assert!(ssh_size(65, 40, false, true).1 < ssh_size(65, 40, false, false).1);
     }
 }

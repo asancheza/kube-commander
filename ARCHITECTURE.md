@@ -9,11 +9,18 @@ For an English code walkthrough, including example request flows and extension p
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | CLI, configuration, interface selection, and terminal loop |
+| `src/config.rs` | Shared private configuration paths and anchored context-pattern matching |
+| `src/links.rs` | Personal/context bookmarks, URL validation, and asynchronous desktop browser launching |
 | `src/app.rs` | TUI state and navigation, requests, cancellation, and results |
 | `src/ui.rs` | Ratatui rendering: cards, tables, inspector, charts, and modals |
+| `src/theme.rs` | Per-view palettes, preview selection, and UI-only color translation preserving PTY colors |
+| `src/command_log.rs` | Bounded in-memory invocation lifecycle records and redacted command previews |
+| `src/sessions.rs` | Exec/forward/utility-pod forms and validated kubectl argument plans |
 | `src/inspector.rs` | Readable resource descriptions derived from the loaded JSON |
 | `src/components.rs` | Evidence-based component hints derived from scanned pods |
 | `src/argo.rs` | Argo resource normalization, discovery/source states, and synthetic fixtures |
+| `src/network.rs` | Discovery-driven network inventory, configured-hostname summaries, scoped component evidence, and synthetic fixtures |
+| `src/repos.rs` | Local repository discovery, bounded file access, action forms, and confirmed Git/gh operations |
 | `src/quota.rs` | Limit validation, quota review, and structured TUI editing |
 | `src/ssh.rs` | Local context-specific routes and SSH/Teleport command plans |
 | `src/ssh_terminal.rs` | Local/SSH PTYs, private local kubeconfig overlays, bounded I/O, emulation, and cleanup |
@@ -42,6 +49,18 @@ flowchart LR
 
 Grafana integration is a link to the configured dashboard, not an additional API or an iframe.
 
+The TUI Network tab uses a dedicated `Request::Network`, not a synthetic Kubernetes `network` resource. It discovers listable APIs and reads supported namespace-scoped routing, endpoint, policy, and component-pod sources through the existing bounded pagination backend. Each source failure is retained in the discovery report and marks the combined inventory partial; optional APIs are not guessed. `o` reuses the relationship inspector for on-demand route-to-Service-to-EndpointSlice-to-Pod references, with per-report list caching, delegation limits, and explicit cross-namespace/authorization limitations. The feature does not resolve DNS, contact Envoy admin endpoints, read TLS secrets, or mutate cluster state.
+
+Network normalizes and publishes each received resource page through the worker's existing resource-page channel, before the source or combined inventory completes. The first new Network page replaces any cached snapshot, with subsequent pages appended and marked partial. The final inventory retains completed pages even if a later page fails. Services and routing resources are prioritized before the component-pod scan.
+
+The Network type selector is a local filter over the loaded inventory, composed with the text filter and namespace scope. Its menu adds no permanent layout row and remains usable during reads. Header and tabs use one content row plus their separator; the status allocates a second row only while loading. Terminal-dock sizing uses that same busy-dependent layout.
+
+The optional Ctrl+L command panel occupies up to six body rows before the terminal dock is calculated. Both drawing and PTY resizing use this shared layout. Its per-worker/App watch-backed ring retains at most 100 records regardless of panel visibility, so there is no queued logging backlog. Runner spans publish start and completion outcomes with duration; interrupted processes use typed cancellation/timeout classification. Managed PTYs keep their own spans through exit or closure. Output, environment, and shell keystrokes are excluded; known sensitive arguments and payloads are redacted. This covers application-launched backend commands and terminal sessions, not all subprocesses, credential-plugin internals, or HTTP traffic.
+
+Shift+T previews four per-view themes and supports confirmation or rollback without backend requests. `--theme` controls the initial palette; it does not persist interactive changes. Base widget swatches are translated after rendering, excluding the embedded terminal screen so indexed and truecolor output remain unchanged. Modal areas are themed after their own rendering to avoid remapping already-themed background cells.
+
+The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo and web paths cannot create utility sessions.
+
 ## Cluster connection and identity
 
 Startup enumerates kubeconfig contexts. If `--context` was not provided, the interface requires choosing one before querying Kubernetes. The kubeconfig's `current-context` is not modified.
@@ -53,6 +72,10 @@ Commands are built as `std::process::Command` arguments without shell interpolat
 ## TUI: work outside the rendering thread
 
 The main thread handles keys, polls results without blocking, and redraws approximately every 100 ms when there is no input. Kubernetes I/O runs in a dedicated worker with a request queue.
+
+`main::Panes` optionally owns two independent Apps/workers. F12 toggles the left/right split, and F11 routes subsequent input to the other App. The right App inherits the initial context/namespace but starts in Pods; later navigation is independent. Rendering and modal bounds are restricted to each pane, and PTY sizing uses that pane's dimensions. A hidden right App remains polled to drain results/terminal output, but does not auto-refresh. Its state survives toggling. Exit is guarded against mutations in either App.
+
+Repositories use a TUI-only, non-deserializable request and the worker's bounded subprocess runner, with an explicit working directory and noninteractive Git/gh prompts. File access rejects traversal, `.git`, symlinks, binary/oversized previews, and overwrites on creation. Parent navigation changes the browsing root explicitly rather than permitting relative traversal inside file operations. Each mutation requires a validated form and `RUN`; there are no implicit publishing steps. External editing leaves raw/alternate-screen mode and restores it afterward; absent EDITOR selects Vim with filetype plugins/indentation, syntax, and basic navigation/status options enabled, without writing user configuration. Explicit EDITOR arguments are preserved.
 
 Communication is split across:
 
@@ -76,9 +99,9 @@ The backend publishes a snapshot after each source, in this order:
 
 1. Node inventory and health.
 2. Node metrics and CPU/RAM capacity.
-3. Pod summary.
-4. Deployment summary.
-5. Warning events.
+3. Warning events, publishing a latest-20 sample after each page.
+4. Pod summary.
+5. Deployment summary.
 6. Pod metrics.
 
 Reads are sequential; the improvement is publishing results per source, not launching all queries simultaneously. Nodes and CPU/RAM are prioritized so large workload lists do not hide basic information.
@@ -87,7 +110,7 @@ The progress counter reports **sources that have finished**, including those tha
 
 TUI resource lists publish each page's rows through an `mpsc` channel; the table and inspector can display them while the download continues. Node, pod, and deployment summaries accumulate each page and publish `Partial` counts. None is presented as a complete inventory until its final page arrives. Subsequent errors do not turn a partial table into a complete list. CPU/RAM totals require exact coverage of the node inventory.
 
-Warnings are grouped by reason and namespace using the 20 most recent events in the sample. A group's counter counts records in that sample, not historical occurrences across the cluster.
+Warnings are grouped by reason and namespace using the 20 most recent events in the sample. Each received Event page is merged, sorted, truncated, and published as partial; a late failure retains completed pages' sample and records a warning. A group's counter counts records in that sample, not historical occurrences across the cluster.
 
 Component hints are derived from the same pod pages, not an additional source/query. Known names, selected labels, image basenames, and namespaces observed on pods produce bounded evidence. Namespace-only hints are weaker than workload signals. Partial/failing pod scans remain partial/unavailable, and namespace filtering limits detection; this is not an authoritative installation or health inventory.
 
@@ -125,8 +148,15 @@ Navigation shortcuts during a read are not discarded: they retain the latest req
 
 ### Interactive node SSH
 
-The application loads a local context-to-route mapping from `$XDG_CONFIG_HOME/kube-commander/ssh.json`, or `~/.config/kube-commander/ssh.json` when XDG is unset. `--ssh-config` overrides that path. An absent default file leaves SSH unconfigured; unreadable, malformed, or oversized files produce explicit errors. Files are limited to 64 KiB, and unknown fields and invalid users/bastions are rejected. User fields may be omitted to retain SSH's normal login defaults. There are no built-in corporate hosts, credentials, region mappings, or automatic context fallbacks.
+The application loads a local context-to-route mapping from `$XDG_CONFIG_HOME/kube-commander/ssh.json`, or `~/.config/kube-commander/ssh.json` when XDG is unset. `--ssh-config` overrides that path. An absent default file leaves SSH unconfigured; unreadable, malformed, or oversized files produce explicit errors. Files are limited to 64 KiB, and unknown fields and invalid users/bastions are rejected. User fields may be omitted to retain SSH's normal login defaults. Exact context keys take precedence over case-sensitive, whole-name `*` patterns. Multiple matching patterns fail explicitly rather than selecting an arbitrary route. There are no built-in corporate hosts, credentials, region mappings, hostname interpolation, or automatic context fallbacks.
 
+Routes default to `strict_host_key_checking: "ask"` and may explicitly opt out with `"no"`. The option is passed directly to the node SSH command (including the quoted inner SSH command for Teleport), not to Teleport or the separate ProxyJump client's bastion authentication. Plans carry the opt-out flag so the terminal displays a warning. Known-hosts storage is not redirected or discarded.
+
+Shift+S opens a single-command form pinned to context/node/UID. Ctrl+S validates the one-line command and uses the existing `SshNode` identity read before constructing `ssh::Plan::remote`. The plan passes the command as one SSH argument, disables the remote PTY with `-T`, and omits Teleport's interactive `-t`; no local shell evaluates the text. The node's remote shell intentionally interprets it. Completed command tabs retain output/nonzero exit status rather than being automatically removed by App polling. Interactive SSH retains its existing behavior.
+
+Interactive SSH now opens a destination form: selected Node (fresh UID/InternalIP verification) or explicit manual IP. The manual plan shares transport construction and address validation but bypasses Node reads intentionally; it works while a read is pending or the VM is not registered. Its SSH IP label distinguishes this path. Context, mutation state, demo mode, and the eight-tab limit are checked before launch.
+
+Shift+L opens a local bookmark menu with Personal, Global, and Cluster tabs. Personal/global arrays remain independent, while Cluster combines exact or unambiguously matched context links with discovered HTTPProxy entries. Tab/Shift+Tab and Left/Right change the category and reset the query/selection. This is local categorization, not automatic sharing. Its JSON is separate from SSH routes; both reuse config.rs for paths and pattern matching. It accepts HTTP/HTTPS without embedded credentials and preserves query/fragment syntax. In Network, links.rs also converts loaded Contour HTTPProxy virtual hosts to HTTP/HTTPS root URLs according to their TLS configuration. Hostname validation rejects wildcard/invalid values and reports skipped counts; delegated proxies have no independent link. Deduplication preserves configured bookmarks, and partial inventories are explicitly labelled. Desktop browser launch runs in its own worker with a ten-second opener timeout, direct process arguments, and explicit error reporting, independent of Kubernetes reads. Each split App retains its own menu/context. No network call or browser is launched merely by loading configuration or opening the menu.
 Pressing `s` in Nodes sends an internal-only `SshNode` read to the existing worker. The backend re-reads the node with the pinned context and checks its UID against the selected snapshot before returning fresh metadata and addresses. This request is excluded from HTTP deserialization; the web interface cannot start SSH sessions.
 
 The application selects a valid fresh `InternalIP`, preferring IPv4, and builds an immutable command plan. It does not substitute external IPs. The verified response queues the session immediately, with no typed-name confirmation. Reads and connections are separate operations, not an atomic guarantee against address changes.
@@ -137,17 +167,21 @@ The client runs in a separate PTY using `portable-pty`, while the application's 
 
 While the terminal is focused, keys are handled before resource shortcuts: `Ctrl+C` reaches the remote terminal, Esc remains available to terminal editors, and `Ctrl+]` closes the tab. `F7` returns to resources without disconnecting; `Ctrl+PgUp/PgDn` selects another terminal tab. Successful exits close automatically; nonzero exits preserve terminal output and exit status until dismissed. Automatic Kubernetes refresh pauses while terminal input has focus. Closing a running session stops its managed child and foreground process groups on Unix, closes the I/O channels, joins workers, and reaps the child.
 
-SSH uses the installed clients and existing credentials rather than embedding an SSH protocol implementation. Host-key and authentication prompts are rendered in the panel; it does not automatically accept host keys or edit SSH configuration. The application invalidates cached views after the session; shell commands themselves are outside the Kubernetes mutation confirmations. Demo mode rejects SSH.
+SSH uses the installed clients and existing credentials rather than embedding an SSH protocol implementation. Host-key and authentication prompts are rendered in the panel; it does not automatically accept host keys unless the route explicitly disables verification, and it does not edit SSH configuration. The application invalidates cached views after the session; shell commands themselves are outside the Kubernetes mutation confirmations. Demo mode rejects SSH.
 
 ### Tabbed local shells
 
-Local and SSH sessions share the PTY engine and an eight-tab limit. `F7` opens the first local shell or toggles resource/terminal focus; `F8` adds a local tab. The internal-only `LocalShell` request retrieves the selected context metadata with `kubectl config view --minify`, without `--raw` or a cluster API query. HTTP deserialization excludes this request.
+Local, SSH, container exec, and port-forward sessions share the PTY engine and an eight-tab limit. `F7` opens the first local shell or toggles resource/terminal focus; `F8` adds a local tab and `F9` lists sessions for focus or explicit stop/close. The internal-only `LocalShell` request retrieves the selected context metadata with `kubectl config view --minify`, without `--raw` or a cluster API query. HTTP deserialization excludes this request.
 
 The local session creates a private temporary kubeconfig overlay containing the initial current-context, cluster/user references, and namespace. The child's `KUBECONFIG` merges this overlay before the original explicit kubeconfig, existing KUBECONFIG paths, or default home configuration. Original files and credential data are not copied or rewritten. All-namespaces listing scope maps to `default` for the shell. The temporary file lives with the session and is removed when it is dropped.
 
 Each tab starts `$SHELL -i` (fallback `/bin/sh`) with initial context/namespace labels and environment variables. Later resource navigation does not retarget an existing tab. Shell startup files, explicit flags, and commands can override that initial state: the labels are not a live authority or sandbox. Commands have the user's full local permissions and bypass built-in confirmations.
 
 The worker continues to be polled while terminals are open. All PTYs are resized to the dock dimensions. On Unix, nonblocking I/O lets workers stop even when another process retains a PTY endpoint; output is drained during managed-child shutdown. Deliberately detached/background jobs are not a managed job service and may outlive a launching shell. Returning to resources or closing a tab invalidates snapshots. Demo mode rejects local shells.
+
+Container exec and TCP forwarding use validated `sessions::Plan` arguments and an internal preflight read. Context and namespace remain explicit for the process lifetime; exec verifies the pod UID/container state and forwards bind only `127.0.0.1`. A bounded output tail distinguishes forwarding startup from kubectl's reported local listener. Exec/forward tabs retain successful exits as well as failures until explicitly closed. Shutdown owns the local kubectl process, not arbitrary remote container descendants. No interactive processes can be started by HTTP requests or in demo mode.
+
+The TUI Explorer opens a searchable catalog populated by API-resource discovery independently of CRD-definition permissions. Built-ins remain available during failed/in-flight discovery, discovered descriptors are cached only for their context, and core Secrets are excluded. It stores a concrete API descriptor outside `Kind` and uses bounded raw-API pagination for CRDs, served instances, and selected built-in workload/storage types. Inventory caches are not shared with fixed kinds. On-demand relationship reports are keyed by context and resource UID, distinguish ownership from references/labels, preserve per-query errors, and cap display at 500 lines. Workload changes have review/exact-name confirmation, fresh identity checks, server dry-run, and command-specific preconditions; direct scaling may be reconciled by autoscalers or GitOps. Individual Pod/Job/Namespace deletion sends UID/resourceVersion-preconditioned DeleteOptions through raw DELETE, using private temporary files and a body-level server dry-run; acceptance is not finalization and force/finalizer removal is not offered. Namespace-scoped permission rules preserve kubectl errors and the possibility of incomplete external-authorizer results. All these additional request variants are excluded from HTTP deserialization.
 
 ## Kubernetes queries and pagination
 

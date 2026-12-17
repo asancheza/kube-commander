@@ -241,8 +241,16 @@ async fn command(
                     let partial = inventory.partial();
                     json!({"type":"argo","rows":inventory.rows,"sources":inventory.sources,"partial":partial})
                 }
-                Response::SshNode(_) | Response::LocalShell(_) => {
-                    return error(StatusCode::BAD_REQUEST, "Terminals are TUI-only");
+                Response::SshNode(_)
+                | Response::RepoRows(..)
+                | Response::RepoEditor(_)
+                | Response::Network(_)
+                | Response::DiscoveredTypes { .. }
+                | Response::LocalShell(_)
+                | Response::Session(_)
+                | Response::Report { .. }
+                | Response::Relations { .. } => {
+                    return error(StatusCode::BAD_REQUEST, "Requested feature is TUI-only");
                 }
                 Response::Bootstrap { contexts, current } => json!({
                     "type":"bootstrap", "contexts":contexts, "current":current,

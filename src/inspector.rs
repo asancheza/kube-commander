@@ -200,6 +200,115 @@ pub fn describe(kind: Kind, resource: &Resource) -> Vec<Section> {
     }
     let mut sections = vec![identity];
     match kind {
+        Kind::Custom | Kind::Network => {
+            if raw["kind"] == "CustomResourceDefinition" {
+                let mut next = Section::new("SCHEMA DEFINITION, NOT AN INSTANCE");
+                next.field(
+                    "Browse objects",
+                    "Return to list and press Enter (or Space > Browse instances)",
+                );
+                next.field(
+                    "Direct access",
+                    "Press b and search NodePool / nodepools instead",
+                );
+                sections.push(next);
+            }
+            let mut section = Section::new("RESOURCE");
+            section.read("API version", raw, "/apiVersion");
+            section.read("Kind", raw, "/kind");
+            section.field("Status", &resource.status);
+            section.field("Summary", &resource.summary);
+            for (label, pointer) in [
+                ("Schedule", "/spec/schedule"),
+                ("Suspended", "/spec/suspend"),
+                ("Active Jobs", "/status/active"),
+                ("Succeeded", "/status/succeeded"),
+                ("Failed", "/status/failed"),
+                ("Completions", "/spec/completions"),
+                ("Storage class", "/spec/storageClassName"),
+                ("Volume", "/spec/volumeName"),
+                ("Requested storage", "/spec/resources/requests/storage"),
+                ("Capacity", "/status/capacity/storage"),
+                ("PV capacity", "/spec/capacity/storage"),
+                ("Reclaim policy", "/spec/persistentVolumeReclaimPolicy"),
+                ("Provisioner", "/provisioner"),
+                ("Binding mode", "/volumeBindingMode"),
+                ("Expansion allowed", "/allowVolumeExpansion"),
+            ] {
+                if let Some(value) = raw.pointer(pointer) {
+                    section.field(
+                        label,
+                        if value.is_string() {
+                            value.as_str().unwrap_or("").into()
+                        } else {
+                            value.to_string()
+                        },
+                    );
+                }
+            }
+            sections.push(section);
+            if kind == Kind::Network {
+                let mut network = Section::new("NETWORK CONFIGURATION (NOT LIVE DNS / DATAPATH)");
+                network.field(
+                    "Trace",
+                    "o loads route -> Service -> EndpointSlice -> Pod references",
+                );
+                for (label, pointer) in [
+                    ("Virtual host / TLS reference", "/spec/virtualhost"),
+                    ("Hostnames", "/spec/hostnames"),
+                    ("Ingress class", "/spec/ingressClassName"),
+                    (
+                        "Ingress class annotation",
+                        "/metadata/annotations/kubernetes.io~1ingress.class",
+                    ),
+                    ("Routes", "/spec/routes"),
+                    ("Rules", "/spec/rules"),
+                    ("Delegation", "/spec/includes"),
+                    ("Gateway parents", "/spec/parentRefs"),
+                    ("Listeners", "/spec/listeners"),
+                    ("Addresses", "/status/addresses"),
+                    ("Load balancer", "/status/loadBalancer"),
+                    ("Service ports", "/spec/ports"),
+                    ("Cluster IP", "/spec/clusterIP"),
+                    ("External DNS alias", "/spec/externalName"),
+                    ("Endpoint ports", "/ports"),
+                    ("Endpoints", "/endpoints"),
+                    ("Pod DNS policy", "/spec/dnsPolicy"),
+                    ("Pod DNS configuration", "/spec/dnsConfig"),
+                    ("Pod selectors", "/spec/podSelector"),
+                    ("Ingress policy", "/spec/ingress"),
+                    ("Egress policy", "/spec/egress"),
+                ] {
+                    if let Some(value) = raw.pointer(pointer) {
+                        let text = value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string());
+                        let mut display: String = text.chars().take(4096).collect();
+                        if text.chars().count() > 4096 {
+                            display.push_str("... [truncated; Enter for JSON]");
+                        }
+                        network.field(label, display);
+                    }
+                }
+                sections.push(network);
+            }
+            let mut conditions = Section::new("CONDITIONS");
+            for condition in items(raw, "/status/conditions") {
+                conditions.field(
+                    display(condition.get("type")),
+                    format!(
+                        "{} · {} · {}",
+                        display(condition.get("status")),
+                        display(condition.get("reason")),
+                        display(condition.get("message"))
+                    ),
+                );
+            }
+            if !conditions.fields.is_empty() {
+                sections.push(conditions);
+            }
+        }
         Kind::Argo => {
             let mut argo = Section::new("ARGO · READ-ONLY");
             for (label, path) in [

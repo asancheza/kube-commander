@@ -11,16 +11,21 @@ pub enum Kind {
     Namespaces,
     ResourceQuotas,
     Argo,
+    Custom,
+    #[serde(skip)]
+    Network,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Nodes,
         Self::Pods,
         Self::Deployments,
         Self::Namespaces,
         Self::ResourceQuotas,
         Self::Argo,
+        Self::Custom,
+        Self::Network,
     ];
 
     pub fn resource(self) -> &'static str {
@@ -31,13 +36,15 @@ impl Kind {
             Self::Namespaces => "namespaces",
             Self::ResourceQuotas => "resourcequotas",
             Self::Argo => "argo",
+            Self::Custom => "explorer",
+            Self::Network => "network",
         }
     }
 
     pub fn namespaced(self) -> bool {
         matches!(
             self,
-            Self::Pods | Self::Deployments | Self::ResourceQuotas | Self::Argo
+            Self::Pods | Self::Deployments | Self::ResourceQuotas | Self::Argo | Self::Network
         )
     }
 
@@ -90,6 +97,9 @@ pub fn resources(kind: Kind, value: Value) -> anyhow::Result<Vec<Resource>> {
         let uid = text(raw, "/metadata/uid");
         anyhow::ensure!(name != "-" && uid != "-", "Resource has no name or UID");
         let (status, summary) = match kind {
+            Kind::Custom | Kind::Network => {
+                anyhow::bail!("Explorer/network resources require an explicit API type")
+            }
             Kind::Argo => crate::argo::describe(raw)?,
             Kind::Nodes => {
                 let ready = raw["status"]["conditions"]
@@ -184,13 +194,28 @@ pub fn resources(kind: Kind, value: Value) -> anyhow::Result<Vec<Resource>> {
                 ),
             ),
         };
+        let mut raw = raw.clone();
+        if raw.get("kind").is_none() {
+            let (api, object_kind) = match kind {
+                Kind::Nodes => ("v1", "Node"),
+                Kind::Pods => ("v1", "Pod"),
+                Kind::Deployments => ("apps/v1", "Deployment"),
+                Kind::Namespaces => ("v1", "Namespace"),
+                Kind::ResourceQuotas => ("v1", "ResourceQuota"),
+                Kind::Argo | Kind::Custom | Kind::Network => {
+                    anyhow::bail!("Resource kind is missing")
+                }
+            };
+            raw["kind"] = serde_json::json!(object_kind);
+            raw["apiVersion"] = serde_json::json!(api);
+        }
         rows.push(Resource {
             name,
             namespace: raw["metadata"]["namespace"].as_str().map(str::to_owned),
             uid,
             status,
             summary,
-            raw: raw.clone(),
+            raw,
         });
     }
     rows.sort_by_key(Resource::identity);
@@ -200,6 +225,7 @@ pub fn resources(kind: Kind, value: Value) -> anyhow::Result<Vec<Resource>> {
 pub fn demo_resources(kind: Kind, namespace: Option<&str>) -> Vec<Resource> {
     use serde_json::json;
     let mut items = match kind {
+        Kind::Custom | Kind::Network => return vec![],
         Kind::Argo => crate::argo::demo_items(),
         Kind::Nodes => vec![
             json!({"metadata":{"name":"worker-eu-01","uid":"demo-node-1","labels":{"topology.kubernetes.io/zone":"eu-west-1a"}},"status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"kubeletVersion":"v1.34.0"}}}),
@@ -240,6 +266,11 @@ pub fn demo_resources(kind: Kind, namespace: Option<&str>) -> Vec<Resource> {
             });
             item["metadata"]["labels"]["kubernetes.io/os"] = json!("linux");
         } else if kind == Kind::Pods {
+            if index == 0 {
+                item["metadata"]["ownerReferences"] = json!([{
+                    "apiVersion":"apps/v1","kind":"ReplicaSet","name":"gateway-7cf8d","uid":"demo-rs-gateway","controller":true
+                }]);
+            }
             item["spec"]["serviceAccountName"] = json!("default");
             item["status"]["qosClass"] = json!("Burstable");
             item["status"]["podIP"] = json!(format!("198.51.100.{}", 10 + index));

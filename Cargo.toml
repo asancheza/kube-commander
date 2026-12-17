@@ -21,6 +21,7 @@ arboard = { version = "3.7.0", default-features = false }
 portable-pty = "0.9"
 vt100 = "0.15"
 tempfile = "3"
+shlex = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["signal", "process", "fs"] }

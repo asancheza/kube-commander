@@ -18,6 +18,7 @@ use crate::ssh::Plan;
 pub enum Origin {
     Ssh(Plan),
     Local(crate::backend::Target),
+    Kubernetes(crate::sessions::Plan),
 }
 
 impl Origin {
@@ -25,17 +26,39 @@ impl Origin {
         match self {
             Self::Ssh(plan) => &plan.context,
             Self::Local(target) => &target.context,
+            Self::Kubernetes(plan) => &plan.target.context,
         }
     }
 
     pub fn title(&self) -> String {
         match self {
-            Self::Ssh(plan) => format!("SSH {} · {} · {}", self.context(), plan.node, plan.address),
+            Self::Ssh(plan) => format!(
+                "{} {} · {} · {}{}",
+                self.label(),
+                self.context(),
+                plan.node,
+                plan.address,
+                plan.remote_command
+                    .as_ref()
+                    .map(|command| format!(" · {command}"))
+                    .unwrap_or_default()
+            ),
             Self::Local(target) => format!(
                 "LOCAL {} · ns {}",
                 target.context,
                 target.namespace.as_deref().unwrap_or("default")
             ),
+            Self::Kubernetes(plan) => plan.title(),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Ssh(plan) if plan.remote_command.is_some() => "SSH CMD",
+            Self::Ssh(plan) if plan.manual_target => "SSH IP",
+            Self::Ssh(_) => "SSH",
+            Self::Local(_) => "LOCAL",
+            Self::Kubernetes(plan) => plan.label(),
         }
     }
 }
@@ -47,6 +70,7 @@ enum Output {
 }
 
 pub struct Session {
+    pub command_span: Option<crate::command_log::Span>,
     pub origin: Origin,
     pub parser: vt100::Parser,
     pub exit_code: Option<u32>,
@@ -60,9 +84,47 @@ pub struct Session {
     output_closed: bool,
     stopped: Arc<AtomicBool>,
     _kubeconfig: Option<tempfile::NamedTempFile>,
+    forward_output: Vec<u8>,
+    forward_ready: bool,
 }
 
 impl Session {
+    pub fn kubernetes(
+        plan: crate::sessions::Plan,
+        kubeconfig: Option<&std::path::Path>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
+        let mut command = portable_pty::CommandBuilder::new("kubectl");
+        if let Some(path) = kubeconfig {
+            command.arg(format!(
+                "--kubeconfig={}",
+                std::path::absolute(path)?.display()
+            ));
+        }
+        command.args(plan.args()?);
+        command.env("TERM", "xterm-256color");
+        Self::spawn(Origin::Kubernetes(plan), command, None, cols, rows)
+    }
+
+    pub fn state(&self) -> String {
+        if self.error.is_some() {
+            "ERROR".into()
+        } else if let Some(code) = self.exit_code {
+            format!("EXIT {code}")
+        } else if matches!(&self.origin, Origin::Kubernetes(plan) if matches!(plan.operation, crate::sessions::Operation::Forward { .. }))
+        {
+            if self.forward_ready {
+                "LISTENING"
+            } else {
+                "STARTING"
+            }
+            .into()
+        } else {
+            "RUNNING".into()
+        }
+    }
+
     pub fn start(plan: Plan, cols: u16, rows: u16) -> Result<Self> {
         let command = plan.command();
         Self::spawn(Origin::Ssh(plan), command, None, cols, rows)
@@ -166,6 +228,7 @@ impl Session {
         let input_stopped = stopped.clone();
         let output_stopped = stopped.clone();
         let mut session = Self {
+            command_span: None,
             origin,
             parser: vt100::Parser::new(rows.max(1), cols.max(1), 500),
             exit_code: None,
@@ -179,6 +242,8 @@ impl Session {
             output_closed: false,
             stopped,
             _kubeconfig: kubeconfig,
+            forward_output: vec![],
+            forward_ready: false,
         };
         let writer_tx = output_tx.clone();
         session.writer = Some(thread::Builder::new().name("terminal-input".into()).spawn(
@@ -262,7 +327,24 @@ impl Session {
         if let Some(output) = &self.output {
             for _ in 0..64 {
                 match output.try_recv() {
-                    Ok(Output::Data(bytes)) => self.parser.process(&bytes),
+                    Ok(Output::Data(bytes)) => {
+                        if let Origin::Kubernetes(crate::sessions::Plan {
+                            operation: crate::sessions::Operation::Forward { local, .. },
+                            ..
+                        }) = &self.origin
+                            && !self.forward_ready
+                        {
+                            self.forward_output.extend_from_slice(&bytes);
+                            let expected = format!("Forwarding from 127.0.0.1:{local} ->");
+                            self.forward_ready = self
+                                .forward_output
+                                .windows(expected.len())
+                                .any(|window| window == expected.as_bytes());
+                            let discard = self.forward_output.len().saturating_sub(256);
+                            self.forward_output.drain(..discard);
+                        }
+                        self.parser.process(&bytes);
+                    }
                     Ok(Output::Error(error)) => self.error = Some(error),
                     Ok(Output::End) => self.output_closed = true,
                     Err(TryRecvError::Empty) => break,
@@ -287,6 +369,12 @@ impl Session {
             } else {
                 status.exit_code().max(1)
             });
+        }
+        if self.output_closed
+            && let Some(code) = self.exit_code
+            && let Some(span) = self.command_span.take()
+        {
+            span.finish(code == 0 && self.error.is_none());
         }
         Ok(self.exit_code == Some(0) && self.output_closed && self.error.is_none())
     }
@@ -459,6 +547,84 @@ fn encode_key(key: KeyEvent, application_cursor: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_forward_reports_readiness_and_f9_stops_only_the_selected_session() {
+        let plan = crate::sessions::Plan {
+            target: crate::backend::Target {
+                context: "chosen".into(),
+                namespace: Some("apps".into()),
+            },
+            resource_type: "service".into(),
+            name: "api".into(),
+            uid: None,
+            operation: crate::sessions::Operation::Forward {
+                local: 18080,
+                remote: 80,
+            },
+        };
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "printf 'Forwarding from 127.'; sleep 0.05; printf '0.0.1:18080 -> 80\\n'; exec sleep 30"]);
+        let mut session = Session::spawn(Origin::Kubernetes(plan), command, None, 100, 15).unwrap();
+        assert_eq!(session.state(), "STARTING");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while session.state() != "LISTENING" {
+            session.poll().unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Forward did not report readiness"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid = session.child.process_id().unwrap();
+        let mut app = crate::app::App::new(None, false, None);
+        app.terminals.push(session);
+        app.terminal_focused = true;
+        app.key(KeyEvent::from(KeyCode::F(9)));
+        assert!(matches!(
+            app.modal,
+            Some(crate::app::Modal::Sessions { .. })
+        ));
+        app.key(KeyEvent::from(KeyCode::Delete));
+        assert!(app.terminals.is_empty());
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn successful_kubernetes_sessions_remain_visible_until_explicitly_closed() {
+        let plan = crate::sessions::Plan {
+            target: crate::backend::Target {
+                context: "chosen".into(),
+                namespace: Some("apps".into()),
+            },
+            resource_type: "pod".into(),
+            name: "api".into(),
+            uid: Some("uid".into()),
+            operation: crate::sessions::Operation::Exec {
+                container: "app".into(),
+                shell: "/bin/sh".into(),
+            },
+        };
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "printf 'completed\\n'"]);
+        let session = Session::spawn(Origin::Kubernetes(plan), command, None, 80, 10).unwrap();
+        let mut app = crate::app::App::new(None, false, None);
+        app.terminals.push(session);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app.terminals[0].exit_code.is_none() {
+            app.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        app.poll();
+        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(app.terminals[0].state(), "EXIT 0");
+    }
 
     #[test]
     #[cfg(unix)]

@@ -28,6 +28,11 @@ const CATALOG: &[(&str, &[&str])] = &[
     ("Cluster Autoscaler", &["cluster-autoscaler"]),
     ("Contour", &["contour", "heptio-contour"]),
     ("CoreDNS", &["coredns"]),
+    ("Envoy", &["envoy"]),
+    ("Kapcom", &["kapcom"]),
+    ("Pathfinder", &["pathfinder"]),
+    ("Node-local DNS", &["node-local-dns", "node-cache"]),
+    ("dnsmasq", &["dnsmasq"]),
     ("External DNS", &["external-dns"]),
     (
         "External Secrets",

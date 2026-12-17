@@ -38,6 +38,17 @@ impl std::fmt::Display for OutputTooLarge {
 }
 impl std::error::Error for OutputTooLarge {}
 
+#[derive(Debug)]
+struct CommandInterrupted(&'static str);
+
+impl std::fmt::Display for CommandInterrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CommandInterrupted {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
@@ -80,6 +91,48 @@ pub struct Target {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    #[serde(skip)]
+    Repos {
+        browser: Box<crate::repos::Browser>,
+        op: Box<crate::repos::Op>,
+    },
+    #[serde(skip)]
+    Network {
+        target: Target,
+    },
+    #[serde(skip)]
+    DiscoverTypes {
+        target: Target,
+    },
+    #[serde(skip)]
+    JobLogs {
+        target: Target,
+        resource: Resource,
+    },
+    #[serde(skip)]
+    PrepareSession {
+        plan: Box<crate::sessions::Plan>,
+    },
+    #[serde(skip)]
+    Custom {
+        target: Target,
+        resource_type: crate::custom::Type,
+    },
+    #[serde(skip)]
+    Relations {
+        target: Target,
+        resource: Resource,
+    },
+    #[serde(skip)]
+    Permissions {
+        target: Target,
+    },
+    #[serde(skip)]
+    Change {
+        target: Target,
+        resource: Resource,
+        change: crate::operations::Change,
+    },
     #[serde(skip)]
     LocalShell {
         target: Target,
@@ -125,6 +178,24 @@ pub enum Request {
 }
 
 pub enum Response {
+    RepoRows(Vec<Resource>, String),
+    RepoEditor(PathBuf),
+    Network(Box<crate::network::Inventory>),
+    DiscoveredTypes {
+        context: String,
+        types: Vec<crate::custom::Type>,
+        error: Option<String>,
+    },
+    Session(Box<crate::sessions::Plan>),
+    Report {
+        title: String,
+        body: String,
+    },
+    Relations {
+        context: String,
+        uid: String,
+        body: String,
+    },
     Argo(Box<crate::argo::Inventory>),
     LocalShell(Value),
     SshNode(Box<Resource>),
@@ -146,6 +217,7 @@ pub struct Reply {
 }
 
 pub struct Worker {
+    pub command_log: crate::command_log::Log,
     sender: Option<mpsc::Sender<Request>>,
     pub receiver: mpsc::Receiver<Result<Reply>>,
     pub progress: tokio::sync::watch::Receiver<String>,
@@ -167,6 +239,8 @@ pub struct ResourcePage {
 
 impl Worker {
     pub fn start(kubeconfig: Option<PathBuf>, prometheus: prometheus::Config) -> Self {
+        let command_log = crate::command_log::Log::default();
+        let backend_log = command_log.clone();
         let (sender, jobs) = mpsc::channel();
         let (results, receiver) = mpsc::channel();
         let (progress_sender, progress) = tokio::sync::watch::channel(String::new());
@@ -181,6 +255,7 @@ impl Worker {
             let mut backend = Backend::new(kubeconfig, stop)
                 .with_prometheus(prometheus)
                 .with_progress(progress_sender, request_stop);
+            backend.command_log = backend_log;
             backend.overview_updates = Some(backend_overview);
             backend.resource_pages = Some(page_sender);
             while let Ok(request) = jobs.recv() {
@@ -193,6 +268,7 @@ impl Worker {
             }
         });
         Self {
+            command_log,
             sender: Some(sender),
             receiver,
             progress,
@@ -233,6 +309,7 @@ impl Drop for Worker {
 }
 
 pub struct Backend {
+    command_log: crate::command_log::Log,
     executable: OsString,
     kubeconfig: Option<PathBuf>,
     cancelled: Arc<AtomicBool>,
@@ -268,13 +345,59 @@ pub fn prepared_commands(
     resource: &Resource,
     kubeconfig: Option<&std::path::Path>,
 ) -> Result<Vec<(String, String)>> {
+    ensure!(kind != Kind::Custom, "Choose an explicit Explorer API type");
+    let resource_type = if kind == Kind::Argo {
+        crate::argo::resource_name(resource)?
+    } else {
+        kind.resource()
+    };
+    prepared_resource_commands(
+        target,
+        kind,
+        resource,
+        resource_type,
+        kind.namespaced(),
+        kubeconfig,
+    )
+}
+
+pub fn prepared_custom_commands(
+    target: &Target,
+    ty: &crate::custom::Type,
+    resource: &Resource,
+    kubeconfig: Option<&std::path::Path>,
+) -> Result<Vec<(String, String)>> {
+    ty.validate()?;
+    let qualified = if ty.group.is_empty() {
+        ty.plural.clone()
+    } else {
+        format!("{}.{}", ty.plural, ty.group)
+    };
+    prepared_resource_commands(
+        target,
+        Kind::Custom,
+        resource,
+        &qualified,
+        ty.namespaced,
+        kubeconfig,
+    )
+}
+
+fn prepared_resource_commands(
+    target: &Target,
+    kind: Kind,
+    resource: &Resource,
+    resource_type: &str,
+    namespaced: bool,
+    kubeconfig: Option<&std::path::Path>,
+) -> Result<Vec<(String, String)>> {
     ensure!(!target.context.is_empty(), "Choose a context first");
     ensure!(
         !resource.name.is_empty() && !resource.name.starts_with('-'),
         "Invalid resource name"
     );
     let mut scope = vec![format!("--context={}", target.context)];
-    if kind.namespaced() {
+    if namespaced {
         let namespace = resource
             .namespace
             .as_deref()
@@ -288,11 +411,6 @@ pub fn prepared_commands(
             path.to_str().context("Kubeconfig path is not UTF-8")?
         ));
     }
-    let resource_type = if kind == Kind::Argo {
-        crate::argo::resource_name(resource)?
-    } else {
-        kind.resource()
-    };
     let mut commands = vec![
         ("Describe", vec!["describe", resource_type, &resource.name]),
         (
@@ -384,8 +502,92 @@ pub fn action_args(
     Ok(args)
 }
 
+fn demo_explorer(ty: &crate::custom::Type, namespace: Option<&str>) -> Result<Vec<Resource>> {
+    use serde_json::json;
+    let ns = namespace.unwrap_or("default");
+    let items = match ty.kind.as_str() {
+        "CustomResourceDefinition" => crate::custom::demo_types().iter().map(|item| json!({
+            "metadata":{"name":format!("{}.{}",item.plural,item.group),"uid":format!("demo-crd-{}",item.plural)},
+            "spec":{"group":item.group,"scope":if item.namespaced {"Namespaced"} else {"Cluster"},
+                "names":{"plural":item.plural,"kind":item.kind},
+                "versions":[{"name":item.version,"served":true,"storage":true}]},
+            "status":{"conditions":[{"type":"Established","status":"True"}]}
+        })).collect(),
+        "Job" => vec![json!({"metadata":{"name":"report-example","namespace":ns,"uid":"demo-job"},
+            "spec":{"completions":1},"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}})],
+        "CronJob" => vec![json!({"metadata":{"name":"report-schedule","namespace":ns,"uid":"demo-cronjob","resourceVersion":"1"},
+            "spec":{"schedule":"*/5 * * * *","suspend":false},"status":{}})],
+        "Service" => vec![json!({"metadata":{"name":"gateway","namespace":ns,"uid":"demo-service"},
+            "spec":{"type":"ClusterIP","clusterIP":"198.51.100.40","selector":{"app":"gateway"},"ports":[{"port":80,"targetPort":8080,"protocol":"TCP"}]}})],
+        "PersistentVolumeClaim" => vec![json!({"metadata":{"name":"data","namespace":ns,"uid":"demo-pvc"},
+            "spec":{"volumeName":"demo-volume","storageClassName":"standard","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"10Gi"}}},
+            "status":{"phase":"Bound","capacity":{"storage":"10Gi"}}})],
+        "PersistentVolume" => vec![json!({"metadata":{"name":"demo-volume","uid":"demo-pv"},
+            "spec":{"storageClassName":"standard","capacity":{"storage":"10Gi"},"persistentVolumeReclaimPolicy":"Retain","claimRef":{"name":"data","namespace":ns,"uid":"demo-pvc"}},
+            "status":{"phase":"Bound"}})],
+        "StorageClass" => vec![json!({"metadata":{"name":"standard","uid":"demo-storageclass"},
+            "provisioner":"example.invalid/csi","reclaimPolicy":"Retain","volumeBindingMode":"WaitForFirstConsumer","allowVolumeExpansion":true})],
+        "ReplicaSet" => vec![json!({"metadata":{"name":"gateway-7cf8d","namespace":"default","uid":"demo-rs-gateway",
+            "ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"gateway","uid":"demo-deploy-1","controller":true}]}})],
+        _ => return Ok(crate::custom::demo_rows(ty).into_iter()
+            .filter(|row| !ty.namespaced || namespace.is_none() || row.namespace.as_deref() == namespace).collect()),
+    };
+    crate::custom::rows(ty, json!({"items":items}))
+}
+
 pub fn demo(request: Request) -> Result<Reply> {
     let response = match request {
+        Request::Repos { .. } => {
+            bail!("Local repository operations are disabled in offline demo mode")
+        }
+        Request::Network { target } => Response::Network(Box::new(crate::network::inventory(
+            &target,
+            Ok(crate::network::demo_types()),
+            |ty, scope| Ok(crate::network::demo_list(ty, scope)),
+        )?)),
+        Request::DiscoverTypes { target } => Response::DiscoveredTypes {
+            context: target.context,
+            types: crate::custom::demo_types(),
+            error: None,
+        },
+        Request::Custom {
+            target,
+            resource_type,
+        } => Response::Rows(demo_explorer(&resource_type, target.namespace.as_deref())?),
+        Request::Relations { target, resource } => {
+            let body = crate::relations::report(&target, &resource, |ty, scope| {
+                if resource.uid.starts_with("demo-network-") {
+                    return Ok(crate::network::demo_list(ty, scope));
+                }
+                let rows = match ty.kind.as_str() {
+                    "Pod" => demo_resources(Kind::Pods, scope.namespace.as_deref()),
+                    "Node" => demo_resources(Kind::Nodes, None),
+                    _ => demo_explorer(ty, scope.namespace.as_deref())?,
+                };
+                Ok(
+                    serde_json::json!({"items":rows.into_iter().map(|row| row.raw).collect::<Vec<_>>()}),
+                )
+            })?;
+            Response::Relations {
+                context: target.context,
+                uid: resource.uid,
+                body,
+            }
+        }
+        Request::Permissions { target } => Response::Report {
+            title: "Effective permissions · OFFLINE DEMO".into(),
+            body: format!(
+                "Context: {}\nNo authorization was evaluated. Use a live context and F4 to query kubectl auth can-i --list.",
+                target.context
+            ),
+        },
+        Request::JobLogs { resource, .. } => Response::Report {
+            title: "Job logs · OFFLINE DEMO".into(),
+            body: format!(
+                "[DEMO / {}] Example Job output. No cluster was contacted.",
+                resource.identity()
+            ),
+        },
         Request::Bootstrap { preferred } => {
             let contexts = vec!["demo-europe".to_owned(), "demo-americas".to_owned()];
             let current = preferred.unwrap_or_default();
@@ -412,6 +614,14 @@ pub fn demo(request: Request) -> Result<Reply> {
             Response::Argo(Box::new(crate::argo::Inventory { rows, sources }))
         }
         Request::Fetch { target, kind } => {
+            ensure!(
+                kind != Kind::Network,
+                "Network inventory requires the dedicated TUI request"
+            );
+            ensure!(
+                kind != Kind::Custom,
+                "Explorer requires an explicit API type (TUI only)"
+            );
             Response::Rows(demo_resources(kind, target.namespace.as_deref()))
         }
         Request::Overview { target } => Response::Overview(Box::new(metrics::demo_overview(
@@ -431,6 +641,8 @@ pub fn demo(request: Request) -> Result<Reply> {
             resource.name
         )),
         Request::Mutate { .. }
+        | Request::PrepareSession { .. }
+        | Request::Change { .. }
         | Request::SshNode { .. }
         | Request::UpdateQuota { .. }
         | Request::LocalShell { .. } => {
@@ -446,6 +658,7 @@ pub fn demo(request: Request) -> Result<Reply> {
 impl Backend {
     pub fn new(kubeconfig: Option<PathBuf>, cancelled: Arc<AtomicBool>) -> Self {
         Self {
+            command_log: crate::command_log::Log::default(),
             executable: "kubectl".into(),
             kubeconfig,
             cancelled,
@@ -495,6 +708,7 @@ impl Backend {
         self.warnings.borrow_mut().clear();
         match &request {
             Request::Bootstrap { .. } => {}
+            Request::PrepareSession { plan } => plan.validate()?,
             Request::Fetch { target, .. }
             | Request::Overview { target }
             | Request::Metrics { target, .. }
@@ -509,6 +723,19 @@ impl Backend {
                     "An explicit context is required"
                 );
             }
+            Request::Repos { .. } => {}
+            Request::Custom { target, .. }
+            | Request::Network { target }
+            | Request::DiscoverTypes { target }
+            | Request::Relations { target, .. }
+            | Request::Permissions { target }
+            | Request::JobLogs { target, .. }
+            | Request::Change { target, .. } => {
+                ensure!(
+                    !target.context.is_empty(),
+                    "An explicit context is required"
+                );
+            }
         }
         let response = self.execute_inner(request)?;
         Ok(Reply {
@@ -517,8 +744,279 @@ impl Backend {
         })
     }
 
+    fn discover_types(&self, target: &Target) -> Result<Vec<crate::custom::Type>> {
+        let mut args = scoped_args(target, false);
+        args.extend([
+            "api-resources".into(),
+            "--verbs=list".into(),
+            "--no-headers=true".into(),
+            "-o=wide".into(),
+        ]);
+        self.run(&args, Duration::from_secs(60))
+            .and_then(|output| crate::custom::Type::discovered(&output))
+    }
+
     fn execute_inner(&self, request: Request) -> Result<Response> {
         match request {
+            Request::Repos { browser, op } => {
+                self.report("Reading local repository...");
+                let output = crate::repos::execute(&browser, *op, |program, args, directory| {
+                    let mut command = Command::new(program);
+                    command
+                        .args(args)
+                        .current_dir(directory)
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env("GH_PROMPT_DISABLED", "1");
+                    self.run_command(&mut command, program, Duration::from_secs(120))
+                })?;
+                Ok(match output {
+                    crate::repos::Output::Rows(rows, detail) => Response::RepoRows(rows, detail),
+                    crate::repos::Output::Text(body) => Response::Report {
+                        title: "Repository details / diff".into(),
+                        body,
+                    },
+                    crate::repos::Output::Editor(path) => Response::RepoEditor(path),
+                    crate::repos::Output::Changed(text) => Response::Mutated(text),
+                })
+            }
+            Request::Network { target } => {
+                self.report("Discovering network APIs in the selected context...");
+                let mut first = true;
+                let inventory = crate::network::inventory_pages(
+                    &target,
+                    self.discover_types(&target),
+                    |ty, scope, page| {
+                        self.report(format!(
+                            "Network: reading {} in selected namespace scope...",
+                            ty.label()
+                        ));
+                        self.read_api_list_pages(
+                            scope,
+                            &ty.plural,
+                            ty.namespaced,
+                            &ty.api(),
+                            |items| page(items),
+                        )
+                        .map(|_| ())
+                    },
+                    |rows| {
+                        if let Some(pages) = &self.resource_pages {
+                            pages
+                                .send(ResourcePage {
+                                    target: target.clone(),
+                                    kind: Kind::Network,
+                                    rows,
+                                    first,
+                                    argo_source: None,
+                                })
+                                .context("Network resource page receiver disconnected")?;
+                        }
+                        first = false;
+                        Ok(())
+                    },
+                )?;
+                ensure!(
+                    !self.request_cancelled.load(Ordering::Relaxed)
+                        && !self.cancelled.load(Ordering::Relaxed),
+                    "Read cancelled"
+                );
+                Ok(Response::Network(Box::new(inventory)))
+            }
+            Request::DiscoverTypes { target } => {
+                self.report("Discovering listable API resources (CRD-definition permission is not required)…");
+                let result = self.discover_types(&target);
+                let (types, error) = match result {
+                    Ok(types) => (types, None),
+                    Err(error) => (vec![], Some(format!("{error:#}"))),
+                };
+                Ok(Response::DiscoveredTypes {
+                    context: target.context,
+                    types,
+                    error,
+                })
+            }
+            Request::JobLogs { target, resource } => {
+                ensure!(
+                    resource.raw["kind"] == "Job"
+                        && !resource.name.is_empty()
+                        && !resource.name.starts_with('-'),
+                    "Select a valid Job"
+                );
+                let namespace = resource
+                    .namespace
+                    .as_deref()
+                    .context("Job namespace is missing")?;
+                validate_namespace(namespace)?;
+                let exact = Target {
+                    context: target.context,
+                    namespace: Some(namespace.into()),
+                };
+                let mut args = scoped_args(&exact, true);
+                args.extend([
+                    "get".into(),
+                    "jobs.batch".into(),
+                    resource.name.clone(),
+                    "-o=json".into(),
+                ]);
+                let current: Value =
+                    serde_json::from_str(&self.run(&args, Duration::from_secs(25))?)?;
+                ensure!(
+                    current["metadata"]["uid"].as_str() == Some(&resource.uid),
+                    "Job was replaced; refresh before retrying"
+                );
+                let mut args = scoped_args(&exact, true);
+                args.extend([
+                    "logs".into(),
+                    format!("job/{}", resource.name),
+                    "--all-containers=true".into(),
+                    "--tail=300".into(),
+                    "--limit-bytes=262144".into(),
+                    "--timestamps=true".into(),
+                    "--prefix=true".into(),
+                    "--pod-running-timeout=15s".into(),
+                ]);
+                let logs = self.run(&args, Duration::from_secs(30))?;
+                Ok(Response::Report {
+                    title: format!("Job logs · {} · snapshot", resource.identity()),
+                    body: format!(
+                        "One kubectl-selected Pod, not all Job Pods. Up to 300 lines / 256 KiB per container.\nUse the Relationships inspector to identify other owned Pods.\n\n{logs}"
+                    ),
+                })
+            }
+            Request::PrepareSession { plan } => {
+                plan.validate()?;
+                if matches!(plan.operation, crate::sessions::Operation::Utility { .. }) {
+                    return Ok(Response::Session(plan));
+                }
+                let mut args = scoped_args(&plan.target, true);
+                args.extend([
+                    "get".into(),
+                    format!("{}/{}", plan.resource_type, plan.name),
+                    "-o=json".into(),
+                ]);
+                let current: Value =
+                    serde_json::from_str(&self.run(&args, Duration::from_secs(25))?)?;
+                plan.verify(&current)?;
+                Ok(Response::Session(plan))
+            }
+            Request::Custom {
+                target,
+                resource_type,
+            } => {
+                resource_type.validate()?;
+                let mut first = true;
+                let value = self.read_api_list_pages(
+                    &target,
+                    &resource_type.plural,
+                    resource_type.namespaced,
+                    &resource_type.api(),
+                    |items| {
+                        if let Some(pages) = &self.resource_pages {
+                            pages
+                                .send(ResourcePage {
+                                    target: target.clone(),
+                                    kind: Kind::Custom,
+                                    rows: crate::custom::rows(
+                                        &resource_type,
+                                        serde_json::json!({"items":items}),
+                                    )?,
+                                    first,
+                                    argo_source: None,
+                                })
+                                .context("Resource page receiver disconnected")?;
+                        }
+                        first = false;
+                        Ok(())
+                    },
+                )?;
+                Ok(Response::Rows(crate::custom::rows(&resource_type, value)?))
+            }
+            Request::Relations { target, resource } => {
+                let body = crate::relations::report(&target, &resource, |ty, scope| {
+                    ty.validate()?;
+                    self.read_api_list_pages(
+                        scope,
+                        &ty.plural,
+                        ty.namespaced,
+                        &ty.api(),
+                        |_| Ok(()),
+                    )
+                })?;
+                Ok(Response::Relations {
+                    context: target.context,
+                    uid: resource.uid,
+                    body,
+                })
+            }
+            Request::Permissions { mut target } => {
+                let namespace = target.namespace.clone().unwrap_or_else(|| "default".into());
+                validate_namespace(&namespace)?;
+                target.namespace = Some(namespace.clone());
+                let mut args = scoped_args(&target, true);
+                args.extend(["auth".into(), "can-i".into(), "--list".into()]);
+                let rules = self.run(&args, Duration::from_secs(25))?;
+                Ok(Response::Report {
+                    title: format!(
+                        "Effective permissions · {} · namespace {namespace}",
+                        target.context
+                    ),
+                    body: format!(
+                        "Rules reported by kubectl auth can-i --list.\nNamespace: {namespace} (not all namespaces).\nExternal authorizers may make this list incomplete; individual operations remain subject to server authorization.\n\n{rules}"
+                    ),
+                })
+            }
+            Request::Change {
+                target,
+                resource,
+                change,
+            } => {
+                crate::operations::review(&target, &resource, &change)?;
+                let kind = resource.raw["kind"]
+                    .as_str()
+                    .context("Resource kind is missing")?;
+                let qualified = match kind {
+                    "Deployment" => "deployments.apps",
+                    "CronJob" => "cronjobs.batch",
+                    "Pod" => "pods",
+                    "Job" => "jobs.batch",
+                    "Namespace" => "namespaces",
+                    _ => bail!("This resource has no supported workload change"),
+                };
+                let exact = Target {
+                    context: target.context.clone(),
+                    namespace: resource.namespace.clone(),
+                };
+                let mut args = scoped_args(&exact, kind != "Namespace");
+                args.extend([
+                    "get".into(),
+                    qualified.into(),
+                    resource.name.clone(),
+                    "-o=json".into(),
+                ]);
+                let current: Value =
+                    serde_json::from_str(&self.run(&args, Duration::from_secs(25))?)?;
+                if let crate::operations::Change::Delete { kind } = change {
+                    let (args, options) =
+                        crate::operations::deletion(&target, &resource, &current, kind)?;
+                    let mut dry_run = options.clone();
+                    dry_run["dryRun"] = serde_json::json!(["All"]);
+                    self.delete_with_options(&args, &dry_run)
+                        .context("Deletion dry-run failed; no real DELETE was sent")?;
+                    let output = self.delete_with_options(&args, &options)
+                        .context("DELETE failed or its response was lost. It may have been accepted; refresh before retrying. No force/finalizer removal was attempted.")?;
+                    return Ok(Response::Mutated(format!(
+                        "Deletion requested for {}. Acceptance is not completion; finalizers may delay termination.\n\n{output}",
+                        resource.identity()
+                    )));
+                }
+                let args = crate::operations::args(&target, &resource, &current, &change)?;
+                let mut dry_run = args.clone();
+                dry_run.push("--dry-run=server".into());
+                self.run(&dry_run, Duration::from_secs(30))
+                    .context("Server validation failed; no change was requested")?;
+                self.run(&args, Duration::from_secs(30)).map(Response::Mutated)
+                    .context("Workload change failed; it may have applied before a transport failure. Refresh before retrying.")
+            }
             Request::LocalShell { target } => {
                 let output = self.run(
                     &[
@@ -586,6 +1084,10 @@ impl Backend {
                 kind: Kind::Argo,
             } => Ok(Response::Argo(Box::new(self.read_argo(&target)?))),
             Request::Fetch { target, kind } => {
+                ensure!(
+                    kind != Kind::Network,
+                    "Network inventory requires the dedicated TUI request"
+                );
                 let mut first = true;
                 let value =
                     self.read_list_pages(&target, kind.resource(), kind.namespaced(), |items| {
@@ -618,6 +1120,7 @@ impl Backend {
                 self.report_overview(&overview)?;
                 overview.live = metrics::node_live(&nodes, self.raw_metrics(&target, false));
                 self.report_overview(&overview)?;
+                self.overview_events(&target, &mut overview)?;
                 let pods = self.overview_inventory(&target, Kind::Pods, &mut overview);
                 overview.components = match &pods {
                     Ok(value) => Availability::from_result(crate::components::scan(value)),
@@ -631,11 +1134,6 @@ impl Backend {
                 overview.deployments = Availability::from_result(
                     self.overview_inventory(&target, Kind::Deployments, &mut overview)
                         .and_then(|v| metrics::deployment_summary(&v)),
-                );
-                self.report_overview(&overview)?;
-                overview.events = Availability::from_result(
-                    self.read_list(&target, "events", true)
-                        .and_then(metrics::events),
                 );
                 self.report_overview(&overview)?;
                 overview.live.pods = Availability::from_result(
@@ -770,6 +1268,18 @@ impl Backend {
         }
     }
 
+    fn delete_with_options(&self, args: &[String], options: &Value) -> Result<String> {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new()
+            .prefix("kube-commander-delete-")
+            .tempfile()?;
+        serde_json::to_writer(file.as_file_mut(), options)?;
+        file.as_file_mut().flush()?;
+        let mut args = args.to_vec();
+        args.push(format!("--filename={}", file.path().display()));
+        self.run(&args, Duration::from_secs(30))
+    }
+
     fn verify_resource(&self, target: &Target, kind: Kind, resource: &Resource) -> Result<Value> {
         let mut exact = target.clone();
         exact.namespace = resource.namespace.clone();
@@ -831,12 +1341,42 @@ impl Backend {
                     }
                     overview.deployments = Availability::Partial { data };
                 }
-                Kind::Namespaces | Kind::ResourceQuotas | Kind::Argo => {
+                Kind::Namespaces
+                | Kind::ResourceQuotas
+                | Kind::Argo
+                | Kind::Custom
+                | Kind::Network => {
                     bail!("Resource has no Overview summary")
                 }
             }
             self.report_overview(overview)
         })
+    }
+
+    fn overview_events(&self, target: &Target, overview: &mut Overview) -> Result<()> {
+        let mut recent = Vec::new();
+        let result = self.read_list_pages(target, "events", true, |items| {
+            recent.extend(metrics::events(serde_json::json!({"items":items}))?);
+            recent.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            recent.truncate(20);
+            overview.events = Availability::Partial {
+                data: recent.clone(),
+            };
+            self.report_overview(overview)
+        });
+        overview.events = match result {
+            Ok(_) => Availability::Available { data: recent },
+            Err(error) if !recent.is_empty() => {
+                self.warnings.borrow_mut().push(format!(
+                    "Warning events incomplete; completed pages retained: {error:#}"
+                ));
+                Availability::Partial { data: recent }
+            }
+            Err(error) => Availability::Unavailable {
+                reason: format!("{error:#}"),
+            },
+        };
+        self.report_overview(overview)
     }
 
     fn read_list(&self, target: &Target, kind: &str, namespaced: bool) -> Result<Value> {
@@ -1061,11 +1601,6 @@ impl Backend {
     }
 
     fn run(&self, args: &[String], timeout: Duration) -> Result<String> {
-        ensure!(
-            !self.cancelled.load(Ordering::Relaxed)
-                && !self.request_cancelled.load(Ordering::Relaxed),
-            "Request cancelled"
-        );
         let mut command = Command::new(&self.executable);
         // kubectl's plugin dispatcher requires the command before global flags.
         let command_start = args
@@ -1078,6 +1613,38 @@ impl Backend {
         if let Some(path) = &self.kubeconfig {
             command.arg("--kubeconfig").arg(path);
         }
+        self.run_command(&mut command, "kubectl", timeout)
+    }
+
+    fn run_command(
+        &self,
+        command: &mut Command,
+        program: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let span = self.command_log.start(command);
+        let result = self.run_command_inner(command, program, timeout);
+        let outcome = match &result {
+            Ok(_) => "OK",
+            Err(error) => error
+                .downcast_ref::<CommandInterrupted>()
+                .map_or("ERROR", |reason| reason.0),
+        };
+        span.complete(outcome);
+        result
+    }
+
+    fn run_command_inner(
+        &self,
+        command: &mut Command,
+        program: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        if self.cancelled.load(Ordering::Relaxed) || self.request_cancelled.load(Ordering::Relaxed)
+        {
+            return Err(anyhow::Error::new(CommandInterrupted("CANCEL")))
+                .context("Request cancelled");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1088,7 +1655,9 @@ impl Backend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("Cannot start kubectl. Install it and ensure it is in PATH.")?;
+            .with_context(|| {
+                format!("Cannot start {program}. Install it and ensure it is in PATH.")
+            })?;
         let stdout = child.stdout.take().context("No kubectl stdout")?;
         let stderr = child.stderr.take().context("No kubectl stderr")?;
         let out = thread::spawn(move || capture(stdout));
@@ -1131,15 +1700,24 @@ impl Backend {
             .map_err(|_| anyhow::anyhow!("stderr reader failed"))??;
         let error_text = clean(&String::from_utf8_lossy(&stderr.0));
         if let Some(reason) = interrupted {
-            bail!(
-                "kubectl {reason} after {}s. {error_text}",
-                started.elapsed().as_secs()
-            );
+            return Err(anyhow::Error::new(CommandInterrupted(
+                if reason == "cancelled" {
+                    "CANCEL"
+                } else {
+                    "TIMEOUT"
+                },
+            )))
+            .with_context(|| {
+                format!(
+                    "{program} {reason} after {}s. {error_text}",
+                    started.elapsed().as_secs()
+                )
+            });
         }
         let status = status.context("Cannot wait for kubectl")?;
         ensure!(
             status.success(),
-            "kubectl exited with {status}:\n{error_text}\n{}",
+            "{program} exited with {status}:\n{error_text}\n{}",
             clean(&String::from_utf8_lossy(&stdout.0))
         );
         if stdout.1 || stderr.1 {
@@ -1215,6 +1793,406 @@ fn capture(mut reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn utility_preparation_does_not_read_or_mutate_a_cluster_resource() {
+        let mut backend = Backend::new(None, Arc::new(AtomicBool::new(false)));
+        backend.executable = "/nonexistent-kubectl-must-not-run".into();
+        let mut editor = crate::sessions::Editor::utility(&Target {
+            context: "chosen".into(),
+            namespace: Some("tools".into()),
+        })
+        .unwrap();
+        editor.fields[3].value = "RUN".into();
+        let plan = editor.plan().unwrap();
+        let reply = backend
+            .execute(Request::PrepareSession {
+                plan: Box::new(plan),
+            })
+            .unwrap();
+        assert!(
+            matches!(reply.response, Response::Session(plan) if matches!(plan.operation, crate::sessions::Operation::Utility { .. }))
+        );
+        assert!(serde_json::from_value::<Request>(json!({"op":"prepare_session"})).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn job_log_snapshot_pins_object_namespace_and_rejects_replaced_jobs() {
+        let ty = crate::custom::Type {
+            group: "batch".into(),
+            version: "v1".into(),
+            plural: "jobs".into(),
+            kind: "Job".into(),
+            namespaced: true,
+        };
+        let resource = demo_explorer(&ty, Some("apps")).unwrap().remove(0);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let (_dir, backend) = fake_backend(&format!(
+            "printf '%s\\n' \"$*\" >> {}\ncase \" $* \" in *' get '*) printf '%s' {};; *' logs '*) printf 'job output\\n';; *) exit 2;; esac",
+            shell_quote(log.path().to_str().unwrap()),
+            shell_quote(&resource.raw.to_string())
+        ));
+        let reply = backend
+            .execute(Request::JobLogs {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: None,
+                },
+                resource: resource.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(reply.response, Response::Report { body, .. } if body.contains("job output") && body.contains("not all Job Pods"))
+        );
+        let recorded = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(recorded.lines().count(), 2);
+        assert!(recorded.lines().all(|line| line.contains("--namespace=apps") && !line.contains("--all-namespaces")));
+        let (_dir, replaced) =
+            fake_backend("printf '%s' '{\"metadata\":{\"uid\":\"replacement\"}}'");
+        assert!(
+            replaced
+                .execute(Request::JobLogs {
+                    target: Target {
+                        context: "chosen".into(),
+                        namespace: None
+                    },
+                    resource
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn permission_rules_use_an_explicit_namespace_and_surface_denials() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let (_dir, backend) = fake_backend(&format!(
+            "printf '%s\\n' \"$*\" > {}\nprintf 'pods get,list\\n'",
+            shell_quote(log.path().to_str().unwrap())
+        ));
+        let reply = backend
+            .execute(Request::Permissions {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: None,
+                },
+            })
+            .unwrap();
+        let Response::Report { title, body } = reply.response else {
+            panic!("Expected permission report")
+        };
+        assert!(title.contains("namespace default"));
+        assert!(body.contains("External authorizers"));
+        let args = std::fs::read_to_string(log.path()).unwrap();
+        assert!(args.contains("auth can-i --list"));
+        assert!(args.contains("--context=chosen") && args.contains("--namespace=default"));
+        assert!(!args.contains("--all-namespaces"));
+        let (_dir, denied) = fake_backend("printf 'Forbidden' >&2; exit 1");
+        assert!(
+            denied
+                .execute(Request::Permissions {
+                    target: Target {
+                        context: "chosen".into(),
+                        namespace: Some("apps".into())
+                    },
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discovery_uses_api_resources_without_listing_crd_definitions_and_surfaces_failure() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let script = format!(
+            "printf '%s\\n' \"$*\" > {}\ncase \"$1\" in api-resources) printf 'nodepools np karpenter.sh/v1 false NodePool [get list watch] []\\n';; *) printf 'Forbidden CRD definitions' >&2; exit 1;; esac",
+            shell_quote(log.path().to_str().unwrap())
+        );
+        let (_dir, backend) = fake_backend(&script);
+        let request = || Request::DiscoverTypes {
+            target: Target {
+                context: "chosen".into(),
+                namespace: Some("ignored".into()),
+            },
+        };
+        let Response::DiscoveredTypes {
+            types,
+            error,
+            context,
+        } = backend.execute(request()).unwrap().response
+        else {
+            panic!("Expected discovery");
+        };
+        assert_eq!(context, "chosen");
+        assert!(error.is_none() && types[0].plural == "nodepools" && !types[0].namespaced);
+        let args = std::fs::read_to_string(log.path()).unwrap();
+        assert!(args.contains("--context=chosen") && args.contains("--verbs=list"));
+        assert!(!args.contains("customresourcedefinitions") && !args.contains("--namespace"));
+        let (_dir, denied) = fake_backend("printf 'Discovery Forbidden' >&2; exit 1");
+        let Response::DiscoveredTypes { error, .. } = denied.execute(request()).unwrap().response
+        else {
+            panic!("Expected discovery failure");
+        };
+        assert!(error.unwrap().contains("Forbidden"));
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"discover_types","target":{"context":"chosen","namespace":null}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn network_streams_first_page_before_completion_and_retains_it_on_late_failure() {
+        let gate = tempfile::tempdir().unwrap();
+        let release = gate.path().join("release");
+        let first = json!({"metadata":{"continue":"next"},"items":[
+            {"metadata":{"name":"gateway","namespace":"payments","uid":"first-service"},
+             "spec":{"ports":[{"port":80,"targetPort":8080}]}}
+        ]});
+        let discovery = "services v1 true Service [get list]\nhttpproxies projectcontour.io/v1 true HTTPProxy [get list]";
+        let script = format!(
+            r#"case "$1" in
+                api-resources) printf '%s' {discovery} ;;
+                get) case "$*" in
+                    *continue=next*)
+                        while [ ! -f {release} ]; do sleep 0.02; done
+                        printf 'Second network page denied' >&2; exit 1 ;;
+                    */services*) printf '%s' {first} ;;
+                    *) printf '%s' '{{"items":[]}}' ;;
+                esac ;;
+                *) exit 2 ;;
+            esac"#,
+            discovery = shell_quote(discovery),
+            release = shell_quote(release.to_str().unwrap()),
+            first = shell_quote(&first.to_string()),
+        );
+        let (_dir, mut backend) = fake_backend(&script);
+        let (sender, pages) = mpsc::channel();
+        backend.resource_pages = Some(sender);
+        let target = Target {
+            context: "chosen".into(),
+            namespace: Some("payments".into()),
+        };
+        let request_target = target.clone();
+        let handle = thread::spawn(move || {
+            backend.execute(Request::Network {
+                target: request_target,
+            })
+        });
+        let page = pages.recv_timeout(Duration::from_secs(10));
+        let still_loading = !handle.is_finished();
+        std::fs::write(release, b"continue").unwrap();
+        let reply = handle.join().unwrap().unwrap();
+        let page = page.expect("Network must publish its first page before completion");
+        assert!(still_loading && page.first);
+        assert_eq!(page.target, target);
+        assert_eq!(page.kind, Kind::Network);
+        assert_eq!(page.rows.len(), 1);
+        let Response::Network(inventory) = reply.response else {
+            panic!("Expected network inventory");
+        };
+        assert!(inventory.partial);
+        assert_eq!(inventory.rows.len(), 1);
+        assert_eq!(inventory.rows[0].uid, page.rows[0].uid);
+        assert!(inventory.report.contains("Second network page denied"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn network_queries_are_discovered_namespace_scoped_and_read_only() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let discovery = "services v1 true Service [get list]\nhttpproxies projectcontour.io/v1 true HTTPProxy [get list]";
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> {}\ncase \"$1\" in\napi-resources) printf '%s' {};;\nget) printf '%s' '{{\"items\":[]}}';;\n*) exit 2;;\nesac",
+            shell_quote(log.path().to_str().unwrap()),
+            shell_quote(discovery),
+        );
+        let (_dir, backend) = fake_backend(&script);
+        let Response::Network(inventory) = backend
+            .execute(Request::Network {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: Some("payments".into()),
+                },
+            })
+            .unwrap()
+            .response
+        else {
+            panic!("Expected network inventory");
+        };
+        assert!(!inventory.partial && inventory.rows.is_empty());
+        let args = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(args.lines().count(), 3);
+        assert!(args.lines().all(|line| line.contains("--context=chosen")));
+        assert!(args.contains("/api/v1/namespaces/payments/services"));
+        assert!(args.contains("/apis/projectcontour.io/v1/namespaces/payments/httpproxies"));
+        assert!(!args.contains("secrets") && !args.contains("--all-namespaces"));
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"network","target":{"context":"chosen","namespace":"payments"}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn delete_sends_preconditioned_private_bodies_only_after_successful_dry_run() {
+        for outcome in ["success", "dry-run-denied", "uid-changed"] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let bodies = tempfile::NamedTempFile::new().unwrap();
+            let mut resource = demo_resources(Kind::Pods, None).remove(0);
+            resource.raw["metadata"]["resourceVersion"] = json!("17");
+            let mut current = resource.raw.clone();
+            if outcome == "uid-changed" {
+                current["metadata"]["uid"] = json!("replacement");
+            }
+            let script = format!(
+                "printf '%s\\n' \"$*\" >> {}\ncase \"$1\" in\nget) printf '%s' {};;\ndelete)\n for arg do case \"$arg\" in --filename=*) file=\"${{arg#--filename=}}\";; esac; done\n cat \"$file\" >> {}; printf '\\n' >> {}\n if grep -q '\"dryRun\"' \"$file\"; then {}; fi\n printf 'accepted';;\n*) exit 2;; esac",
+                shell_quote(log.path().to_str().unwrap()),
+                shell_quote(&current.to_string()),
+                shell_quote(bodies.path().to_str().unwrap()),
+                shell_quote(bodies.path().to_str().unwrap()),
+                if outcome == "dry-run-denied" {
+                    "printf 'Forbidden delete' >&2; exit 1"
+                } else {
+                    ":"
+                }
+            );
+            let (_dir, backend) = fake_backend(&script);
+            let uid = resource.uid.clone();
+            let result = backend.execute(Request::Change {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: Some("ignored".into()),
+                },
+                resource,
+                change: crate::operations::Change::Delete {
+                    kind: crate::operations::DeleteKind::Pod,
+                },
+            });
+            let args = std::fs::read_to_string(log.path()).unwrap();
+            assert!(
+                !args.contains("--namespace=ignored")
+                    && !args.contains("--all-namespaces")
+                    && !args.contains("--force")
+            );
+            let bodies: Vec<Value> = std::fs::read_to_string(bodies.path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                bodies.len(),
+                match outcome {
+                    "success" => 2,
+                    "dry-run-denied" => 1,
+                    _ => 0,
+                }
+            );
+            for (index, body) in bodies.iter().enumerate() {
+                assert_eq!(
+                    body["preconditions"],
+                    json!({"uid":uid,"resourceVersion":"17"})
+                );
+                assert_eq!(body["propagationPolicy"], "Background");
+                assert_eq!(
+                    body.get("dryRun").cloned(),
+                    if index == 0 {
+                        Some(json!(["All"]))
+                    } else {
+                        None
+                    }
+                );
+            }
+            for filename in args
+                .split_whitespace()
+                .filter_map(|arg| arg.strip_prefix("--filename="))
+            {
+                assert!(
+                    !std::path::Path::new(filename).exists(),
+                    "DeleteOptions tempfile leaked"
+                );
+            }
+            if outcome == "success" {
+                assert!(
+                    matches!(result.unwrap().response, Response::Mutated(message) if message.contains("not completion"))
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_workload_dry_run_never_executes_the_real_change() {
+        let mut resource = demo_resources(Kind::Deployments, None).remove(0);
+        resource.raw["metadata"]["resourceVersion"] = json!("17");
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> {}\ncase \" $* \" in\n*' get '*) printf '%s' {};;\n*' --dry-run=server '*) printf 'Rejected by policy' >&2; exit 1;;\n*) printf 'UNEXPECTED REAL CHANGE' >&2; exit 2;;\nesac",
+            shell_quote(log.path().to_str().unwrap()),
+            shell_quote(&resource.raw.to_string())
+        );
+        let (_dir, backend) = fake_backend(&script);
+        let result = backend.execute(Request::Change {
+            target: Target {
+                context: "chosen".into(),
+                namespace: None,
+            },
+            resource,
+            change: crate::operations::Change::Scale { replicas: 5 },
+        });
+        assert!(format!("{:#}", result.err().unwrap()).contains("Server validation failed"));
+        let lines = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        assert!(
+            lines
+                .lines()
+                .all(|line| line.contains("--namespace=default")
+                    && !line.contains("--all-namespaces"))
+        );
+        assert!(lines.contains("--replicas=5") && lines.contains("--resource-version=17"));
+    }
+
+    #[test]
+    fn new_tui_operations_cannot_be_deserialized_as_http_requests() {
+        for operation in [
+            "prepare_session",
+            "custom",
+            "relations",
+            "permissions",
+            "change",
+            "job_logs",
+        ] {
+            assert!(
+                serde_json::from_value::<Request>(json!({"op":operation})).is_err(),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn explorer_commands_use_the_actual_group_and_scope() {
+        let ty = crate::custom::demo_types().remove(0);
+        let resource = crate::custom::demo_rows(&ty).remove(0);
+        let commands = prepared_custom_commands(
+            &Target {
+                context: "chosen".into(),
+                namespace: Some("ignored".into()),
+            },
+            &ty,
+            &resource,
+            None,
+        )
+        .unwrap();
+        assert!(commands[0].1.contains("'nodepools.karpenter.sh'"));
+        assert!(!commands[0].1.contains("--namespace"));
+    }
 
     #[test]
     #[cfg(unix)]
@@ -1683,6 +2661,62 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
+    fn command_log_reports_running_and_completion_without_subprocess_output() {
+        let gate = tempfile::tempdir().unwrap();
+        let release = gate.path().join("release");
+        let calls = gate.path().join("calls");
+        let (_dir, backend) = fake_backend(&format!(
+            "printf '%s\\n' \"$1\" >> '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; printf sensitive-output; sleep 0.1; exit \"$1\"",
+            calls.display(), release.display()
+        ));
+        let log = backend.command_log.clone();
+        let task = thread::spawn(move || {
+            backend.run(&["0".into()], Duration::from_secs(2)).unwrap();
+            assert!(backend.run(&["7".into()], Duration::from_secs(2)).is_err());
+            assert!(
+                backend
+                    .run(&["0".into()], Duration::from_millis(1))
+                    .is_err()
+            );
+            backend.request_cancelled.store(true, Ordering::Relaxed);
+            assert!(backend.run(&["0".into()], Duration::from_secs(1)).is_err());
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if log
+                .records()
+                .front()
+                .is_some_and(|record| record.outcome == "RUN")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "RUN was not published before subprocess completion"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&release, "").unwrap();
+        task.join().unwrap();
+        let records = log.records();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.outcome)
+                .collect::<Vec<_>>(),
+            ["OK", "ERROR", "TIMEOUT", "CANCEL"]
+        );
+        assert!(records[0].duration >= Duration::from_millis(90));
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "0\n7\n0\n");
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.command.contains("sensitive-output"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn overview_publishes_nodes_and_capacity_before_workloads_finish() {
         let gate = tempfile::tempdir().unwrap();
         let started = gate.path().join("pods-started");
@@ -1733,11 +2767,92 @@ esac"#,
         assert!(partial.pods.is_loading());
         assert!(partial.pods.is_partial());
         assert_eq!(partial.pods.data().unwrap().total, 100);
-        assert_eq!(partial.progress(), (2, 6));
+        assert!(matches!(partial.events, Availability::Available { .. }));
+        assert_eq!(partial.progress(), (3, 6));
         let Response::Overview(final_snapshot) = reply.response else {
             panic!("Expected overview");
         };
         assert_eq!(final_snapshot.progress(), (6, 6));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overview_events_publish_pages_and_retain_sample_on_late_failure() {
+        for fail in [false, true] {
+            let gate = tempfile::tempdir().unwrap();
+            let started = gate.path().join("events-started");
+            let release = gate.path().join("release");
+            let event = |index: u8| {
+                json!({
+                    "metadata":{"namespace":"test","name":format!("event-{index}")},
+                    "involvedObject":{"name":format!("pod-{index}")},
+                    "reason":"FailedScheduling","message":"pending",
+                    "lastTimestamp":format!("2026-01-01T00:00:{index:02}Z")
+                })
+            };
+            let first = json!({"metadata":{"continue":"next"},"items":(0..25).map(event).collect::<Vec<_>>()});
+            let second = json!({"items":[event(30)]});
+            let finish = if fail {
+                "printf '%s' 'event page denied' >&2; exit 1".into()
+            } else {
+                format!("printf '%s' '{second}'")
+            };
+            let script = format!(
+                r#"case "$*" in
+                *continue=next*)
+                    touch '{}'
+                    while [ ! -f '{}' ]; do sleep 0.02; done
+                    {finish} ;;
+                *) printf '%s' '{first}' ;;
+            esac"#,
+                started.display(),
+                release.display()
+            );
+            let (_dir, mut backend) = fake_backend(&script);
+            let (sender, updates) = tokio::sync::watch::channel(None);
+            backend.overview_updates = Some(sender);
+            let handle = thread::spawn(move || {
+                let mut overview = Overview::loading();
+                backend
+                    .overview_events(
+                        &Target {
+                            context: "test".into(),
+                            namespace: None,
+                        },
+                        &mut overview,
+                    )
+                    .unwrap();
+                (overview, backend.warnings.into_inner())
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            let partial = updates.borrow().clone();
+            let pending = !handle.is_finished();
+            std::fs::write(&release, b"continue").unwrap();
+            let (overview, warnings) = handle.join().unwrap();
+            assert!(pending);
+            let partial =
+                partial.expect("First event page must be visible while the next is pending");
+            assert!(partial.events.is_partial());
+            assert_eq!(partial.events.data().unwrap().len(), 20);
+            assert_eq!(partial.events.data().unwrap()[0].object, "pod-24");
+            assert_eq!(overview.events.data().unwrap().len(), 20);
+            if fail {
+                assert!(overview.events.is_partial());
+                assert_eq!(overview.events.data().unwrap()[0].object, "pod-24");
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("completed pages retained"))
+                );
+            } else {
+                assert!(matches!(overview.events, Availability::Available { .. }));
+                assert_eq!(overview.events.data().unwrap()[0].object, "pod-30");
+                assert!(warnings.is_empty());
+            }
+        }
     }
 
     #[cfg(unix)]
