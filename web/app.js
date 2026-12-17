@@ -270,6 +270,14 @@ function renderTelemetry() {
     if (!data) { root.append(element("p","empty","Loading overview…")); return; }
     const scope=state.namespace || "all namespaces";
     root.append(element("p","telemetry-scope",`Context: ${state.context} · Workloads: ${scope} · Node usage/capacity: entire cluster`));
+    const info=element("section","metric-card");
+    info.append(element("h2","",`Cluster info · API server${state.demo?" · DEMO":""}`));
+    for (const [label,section] of [["Cluster",data.cluster.name],["Kubernetes",data.cluster.version]]) {
+      const available=isAvailable(section);
+      const value=available?section.data:section.status==="loading"?"Loading…":`Unavailable: ${unavailableReason(section)}`;
+      info.append(element("p",available?"":"metric-error",`${label}: ${value}`));
+    }
+    root.append(info);
     const cards=element("div","overview-cards");
     cards.append(
       metricCard("READY NODES",data.nodes,(d)=>`${d.ready} / ${d.total}`,(d)=>`${d.cordoned} cordoned · cluster-wide`),

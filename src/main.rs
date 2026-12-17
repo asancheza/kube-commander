@@ -21,6 +21,7 @@ mod ssh;
 mod ssh_terminal;
 mod theme;
 mod ui;
+mod views;
 mod web;
 
 use std::{
@@ -80,6 +81,9 @@ struct Cli {
     /// Personal and context-specific browser links (default: ~/.config/kube-commander/links.json)
     #[arg(long, conflicts_with = "web")]
     links_config: Option<PathBuf>,
+    /// TUI table columns (default: ~/.config/kube-commander/views.yaml)
+    #[arg(long, conflicts_with = "web")]
+    views_config: Option<PathBuf>,
     #[command(flatten)]
     prometheus: prometheus::PrometheusArgs,
 }
@@ -146,6 +150,11 @@ fn main() -> Result<()> {
     let prometheus = prometheus::Config::new(cli.prometheus)?;
     let ssh_config = ssh::Config::load(cli.ssh_config.as_deref())?;
     let links_config = links::Config::load(cli.links_config.as_deref())?;
+    let views_config = if cli.web {
+        views::Config::default()
+    } else {
+        views::Config::load(cli.views_config.as_deref())?
+    };
     if cli.web {
         return tokio::runtime::Runtime::new()?.block_on(web::serve(web::Options {
             kubeconfig: cli.kubeconfig,
@@ -178,6 +187,7 @@ fn main() -> Result<()> {
     app.theme = cli.theme;
     app.ssh_config = ssh_config;
     app.links_config = links_config;
+    app.views_config = views_config;
     app.kubeconfig = cli.kubeconfig.clone();
     app.repos = repos::Browser::new(cli.repos_dir.unwrap_or(std::env::current_dir()?));
     if cli.repos {
@@ -235,6 +245,7 @@ fn main() -> Result<()> {
                 right.theme = left.theme;
                 right.ssh_config = left.ssh_config.clone();
                 right.links_config = left.links_config.clone();
+                right.views_config = left.views_config.clone();
                 right.kubeconfig = left.kubeconfig.clone();
                 right.repos = repos::Browser::new(left.repos.root.clone());
                 right.contexts = left.contexts.clone();
@@ -369,6 +380,27 @@ mod editor_tests {
         panes.apps[0].mutating = false;
         panes.key(KeyEvent::from(KeyCode::Char('q')), size, |_| unreachable!());
         assert!(panes.apps[1].should_quit);
+    }
+
+    #[test]
+    fn cli_accepts_modern_themes_and_rejects_unknown_names() {
+        for (name, expected) in [
+            ("tokyo-night", theme::Theme::TokyoNight),
+            ("catppuccin-mocha", theme::Theme::CatppuccinMocha),
+            ("catppuccin-latte", theme::Theme::CatppuccinLatte),
+            ("rose-pine", theme::Theme::RosePine),
+            ("nord", theme::Theme::Nord),
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["kc", "--demo", "--theme", name])
+                    .unwrap()
+                    .theme,
+                expected
+            );
+        }
+        assert!(Cli::try_parse_from(["kc", "--theme", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["kc", "--web", "--demo"]).is_ok());
+        assert!(Cli::try_parse_from(["kc", "--web", "--theme", "nord"]).is_err());
     }
 
     #[test]

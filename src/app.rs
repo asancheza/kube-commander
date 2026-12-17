@@ -139,6 +139,7 @@ pub struct App {
     pub command_log: crate::command_log::Log,
     pub show_command_log: bool,
     pub links_config: crate::links::Config,
+    pub views_config: crate::views::Config,
     browser: Option<crate::links::BrowserWorker>,
     opening_link: bool,
     pub repos: crate::repos::Browser,
@@ -225,6 +226,7 @@ impl App {
             command_log,
             show_command_log: false,
             links_config: crate::links::Config::default(),
+            views_config: crate::views::Config::default(),
             browser: None,
             opening_link: false,
             ssh_config: crate::ssh::Config::default(),
@@ -3482,10 +3484,15 @@ mod tests {
         assert_eq!(app.theme, crate::theme::Theme::Dark);
         press(&mut app, KeyCode::Char('T'));
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.theme, crate::theme::Theme::Gruvbox);
+        assert_eq!(app.theme, crate::theme::Theme::Nord);
         press(&mut app, KeyCode::Enter);
         assert!(app.modal.is_none());
-        assert_eq!(app.theme, crate::theme::Theme::Gruvbox);
+        assert_eq!(app.theme, crate::theme::Theme::Nord);
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.theme, crate::theme::Theme::Dark);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.theme, crate::theme::Theme::Nord);
         assert_eq!(app.filter, "preserved");
         assert_eq!(app.target.context, target.context);
         assert_eq!(app.target.namespace, target.namespace);

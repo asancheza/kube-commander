@@ -39,6 +39,7 @@ The local/SSH terminal is a separate execution path. Commands typed there do not
 | [`src/app.rs`](src/app.rs) | Own TUI state, navigation, filters, selection, caches, dialogs, confirmations, and terminal tabs. |
 | [`src/ui.rs`](src/ui.rs) | Render the TUI: cards, tables, inspector, charts, dialogs, styled JSON, and terminal cells. |
 | [`src/theme.rs`](src/theme.rs) | Provide selectable UI palettes and translate widget swatches without changing embedded terminal output. |
+| [`src/views.rs`](src/views.rs) | Validate optional YAML table-column layouts and extract built-in/JSON Pointer values from loaded resources and metric rows. |
 | [`src/command_log.rs`](src/command_log.rs) | Keep a bounded, shared in-memory command lifecycle history with redacted previews. |
 | [`src/inspector.rs`](src/inspector.rs) | Produce readable sections from resource JSON without additional API calls. |
 | [`src/components.rs`](src/components.rs) | Match known infrastructure components against already scanned pods and retain bounded evidence. |
@@ -127,6 +128,8 @@ The JSON viewer pretty-prints the document and decorates it at render time with 
 
 Detection includes components such as KEDA, Karpenter, Cilium, Contour, Grafana, Gatekeeper, Fluent Bit, Shredder, OpenTelemetry, Node Problem Detector, and Alertmanager. It reuses the pod scan; it does not add Helm, CRD, or separate namespace queries. Pressing `i` in Overview shows the evidence.
 
+The Overview component panel packs whole names into multiple rows using display widths, preserving namespace-hint markers. Its height grows within the dashboard's remaining budget; an explicit `+N more` row accounts for any hidden components. Partial scans retain their label and loaded count. The existing `i` text viewer contains every component and its evidence and supports arrows, PgUp/PgDn, and Home/End without additional Kubernetes requests.
+
 These are hints, not an authoritative installation or health inventory. Namespace filtering limits the evidence, an empty namespace is not examined through pod scanning, renamed workloads can be missed, and a matching namespace alone does not prove installation. Component detection does not provide cloud credentials.
 
 ### The Argo tab uses API discovery, not pod-name guesses
@@ -141,7 +144,7 @@ This is read-only inventory, not an Argo-server API client: it does not sync app
 
 ## 7. Guarded actions and ResourceQuota editing
 
-For a built-in mutation, the UI asks for the exact resource identity and shows the context. The backend then re-reads the object and checks its UID. Namespaced actions use the selected object's namespace, including when the list is showing all namespaces.
+For a mutation of an existing Kubernetes resource, the UI asks for its exact identity and shows the context. The backend then re-reads the object and checks its UID. Namespaced actions use the selected object's namespace, including when the list is showing all namespaces. Utility-pod creation is a separate create-only session plan confirmed with RUN and Ctrl+S; repository forms also use their own RUN confirmation.
 
 Drain intentionally avoids force, local-data deletion, and eviction bypass flags. A failed drain may still have evicted pods and cordoned the node. A rollout restart reports request acceptance, not rollout completion. The UID precheck for these operations is preventive, not an atomic transaction with the final command.
 
@@ -173,18 +176,25 @@ For SSH, `ssh.rs` reads a private exact-context or unambiguous wildcard route fr
 
 The interactive destination form defaults to the selected Node and offers manual IPv4/IPv6 mode. `Plan::manual` shares transport and address checks, but deliberately skips Kubernetes identity verification and labels the session SSH IP. It can start while a Kubernetes read is pending, unlike the selected-Node path.
 
-Shift+L opens Personal, Global, and Cluster tabs from links.json's personal/global/context entries. Filtering and selection apply only to the active tab; changing tabs resets both. Cluster also includes discovered HTTPProxy links, deduplicated against context bookmarks without hiding the same URL in other tabs. `links::Config` shares config paths/patterns with SSH but does not require an SSH route. App filters the menu locally; Enter dispatches an HTTP/HTTPS URL to a dedicated browser worker, not the Kubernetes worker or a local shell. Browser-opener status/errors are polled without blocking rendering. This is TUI-only and disabled for browser execution in demo.
-
-When opening links from Network, `links::from_httpproxies` additionally reads loaded Contour HTTPProxy virtualhost hostnames/TLS and builds root URLs with resource provenance. It does not query Kubernetes, infer paths, or probe hosts. Wildcard/invalid hosts are counted as skipped; configured duplicate URLs win, and a loading inventory marks the link snapshot partial.
 Shift+S in Nodes reuses that identity-check path for a user-entered remote command. The form pins the context/node and requires Ctrl+S; `Plan::remote` sends a single command argument with no remote PTY, including safe argument quoting for the Teleport hop. Only the target login shell interprets the command. App polling retains completed SSH CMD tabs so their output and exit status remain visible. This does not create a web execution API or enable commands in demo mode.
 
-PTY I/O runs outside the UI thread, with bounded queues and explicit backpressure errors. Resizing updates both PTY and emulator dimensions. `Ctrl+C` and Esc are forwarded to the focused terminal. Successful local/SSH exits close the tab after output is consumed; failed exits retain output until dismissed. Exec/forward tabs always retain their output and exit state until explicitly closed.
+PTY I/O runs outside the UI thread, with bounded queues and explicit backpressure errors. Resizing updates both PTY and emulator dimensions. `Ctrl+C` and Esc are forwarded to the focused terminal. Successful interactive local/SSH exits close the tab after output is consumed; failed exits retain output until dismissed. Exec/forward/utility tabs always retain their output and exit state until explicitly closed.
 
 On Unix, closing a session stops its managed child and foreground process groups, reaps the child, and stops its I/O workers. Temporary overlays are removed when their sessions are dropped. Deliberately detached/background processes are not a managed job service and may outlive their launching shell. Quitting the TUI closes its managed terminal sessions.
 
 Automatic refresh pauses while the console has focus. Returning to resources or closing a session invalidates cached views and requests fresh data. Shell commands themselves have full local/remote user permissions and bypass built-in mutation confirmations. Local AWS/Azure commands use their independently configured CLI credentials. Terminals are TUI-only, excluded from HTTP request deserialization, and disabled in demo mode.
 
-`sessions::Editor` captures a container/shell choice or a pod/Service TCP forwarding target. An internal `PrepareSession` request validates the plan and re-reads the exact resource before any interactive process starts. Exec verifies the selected pod UID and current container state. The PTY runs kubectl directly with explicit context/namespace and optional kubeconfig arguments; it does not interpolate shell commands. Forwards bind only `127.0.0.1`; Service ports are checked against TCP `spec.ports[].port`. A bounded output tail recognizes kubectl's local-listener message without claiming upstream application health. Stopping the local exec process is not proof that arbitrary remote descendants have exited.
+`sessions::Editor` captures a container/shell choice, pod/Service TCP forwarding target, or new utility-pod configuration. An internal `PrepareSession` request validates the plan; exec/forward plans also re-read the exact existing resource before the interactive process starts. Utility plans do not read a nonexistent Pod or create anything during preparation. Exec verifies the selected pod UID and current container state. The PTY runs kubectl directly with explicit context/namespace and optional kubeconfig arguments; it does not interpolate shell commands. Forwards bind only `127.0.0.1`; Service ports are checked against TCP `spec.ports[].port`. A bounded output tail recognizes kubectl's local-listener message without claiming upstream application health. Stopping the local exec process is not proof that arbitrary remote descendants have exited.
+
+### Custom links and browser worker
+
+Shift+L opens Personal, Global, and Cluster tabs from `links.json`'s `personal`, `global`, and `contexts` fields. Filtering and selection apply only to the active tab; changing tabs resets both. `links::Config` shares config paths/patterns with SSH but does not require an SSH route. Exact context keys replace a wildcard's entire list, and ambiguity is reported instead of merging multiple patterns. Personal/global entries do not depend on a context.
+
+The config loader accepts strict JSON of at most 64 KiB, rejects unknown fields and invalid names/URLs, and runs once at startup. An absent default file produces an empty configuration, whereas an absent explicit override is an error. App snapshots matching entries when opening the menu and adds any already loaded Metrics Grafana URL. It never writes bookmarks or reloads them during a menu interaction. The [custom links guide](docs/custom-links.md) documents setup, schema, precedence, keyboard controls, and troubleshooting.
+
+When opening links from Network, `links::from_httpproxies` additionally reads loaded Contour HTTPProxy virtualhost hostnames/TLS and builds root URLs with resource provenance. It does not query Kubernetes, infer paths, or probe hosts. Wildcard/invalid hosts are counted as skipped; configured Cluster URLs win over identical discovered URL strings, without hiding the same URL in Personal/Global. A loading inventory marks the link snapshot partial.
+
+App filters locally; Enter sends the selected HTTP/HTTPS URL to a dedicated browser worker, not the Kubernetes worker or a local shell. Opener status/errors are polled without blocking rendering. The worker does not manage browser authentication or verify the opened service. This is TUI-only; demo mode permits browsing the menu but disables browser execution.
 
 ### Explorer, relationships, and workload operations
 

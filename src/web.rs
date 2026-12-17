@@ -460,6 +460,22 @@ mod tests {
                 .unwrap();
         assert_eq!(body["current"], "");
         assert_eq!(body["contexts"].as_array().unwrap().len(), 2);
+        let response = post_request(
+            app.clone(),
+            &local_token,
+            json!({"request":{"op":"overview","target":{"context":"demo-europe","namespace":"payments"}}}),
+            None,
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 500_000).await.unwrap())
+                .unwrap();
+        assert_eq!(body["overview"]["cluster"]["name"]["data"], "demo-cluster");
+        assert_eq!(
+            body["overview"]["cluster"]["version"]["status"],
+            "available"
+        );
+        assert_eq!(body["overview"]["cluster"]["version"]["data"], "v1.34.1");
         let response=post_request(app,&local_token,json!({"request":{"op":"metrics","target":{"context":"demo-europe","namespace":"payments"},"range":"6h"}}),None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value =

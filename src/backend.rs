@@ -1017,30 +1017,9 @@ impl Backend {
                 self.run(&args, Duration::from_secs(30)).map(Response::Mutated)
                     .context("Workload change failed; it may have applied before a transport failure. Refresh before retrying.")
             }
-            Request::LocalShell { target } => {
-                let output = self.run(
-                    &[
-                        format!("--context={}", target.context),
-                        "config".into(),
-                        "view".into(),
-                        "--minify".into(),
-                        "-o".into(),
-                        "json".into(),
-                    ],
-                    Duration::from_secs(25),
-                )?;
-                let config: Value = serde_json::from_str(&output)
-                    .context("Cannot parse selected kubeconfig context")?;
-                let contexts = config["contexts"]
-                    .as_array()
-                    .context("Kubeconfig has no contexts")?;
-                let context = contexts
-                    .iter()
-                    .find(|context| context["name"].as_str() == Some(target.context.as_str()))
-                    .and_then(|context| context["context"].as_object())
-                    .context("Selected context is missing from kubeconfig")?;
-                Ok(Response::LocalShell(Value::Object(context.clone())))
-            }
+            Request::LocalShell { target } => self
+                .context_config(&target, Duration::from_secs(25))
+                .map(Response::LocalShell),
             Request::SshNode { target, resource } => {
                 ensure!(
                     !resource.name.is_empty() && !resource.name.starts_with('-'),
@@ -1140,6 +1119,15 @@ impl Backend {
                     self.raw_metrics(&target, true)
                         .and_then(|v| metrics::parse_usage(&v, true)),
                 );
+                self.report_overview(&overview)?;
+                self.report("Reading cluster identity from the selected kubeconfig…");
+                overview.cluster.name = Availability::from_result(
+                    self.context_config(&target, Duration::from_secs(5))
+                        .and_then(|context| Self::info_text(&context, "cluster")),
+                );
+                self.report_overview(&overview)?;
+                self.report("Reading Kubernetes API server version…");
+                overview.cluster.version = Availability::from_result(self.server_version(&target));
                 self.report_overview(&overview)?;
                 Ok(Response::Overview(Box::new(overview)))
             }
@@ -1297,6 +1285,50 @@ impl Backend {
             "Resource was replaced since the last refresh; refresh before retrying"
         );
         Ok(current)
+    }
+
+    fn context_config(&self, target: &Target, timeout: Duration) -> Result<Value> {
+        let output = self.run(
+            &[
+                format!("--context={}", target.context),
+                "config".into(),
+                "view".into(),
+                "--minify".into(),
+                "-o".into(),
+                "json".into(),
+            ],
+            timeout,
+        )?;
+        let config: Value =
+            serde_json::from_str(&output).context("Cannot parse selected kubeconfig context")?;
+        let context = config["contexts"]
+            .as_array()
+            .context("Kubeconfig has no contexts")?
+            .iter()
+            .find(|context| context["name"].as_str() == Some(target.context.as_str()))
+            .and_then(|context| context["context"].as_object())
+            .context("Selected context is missing from kubeconfig")?;
+        Ok(Value::Object(context.clone()))
+    }
+
+    fn info_text(value: &Value, key: &str) -> Result<String> {
+        let text = value[key]
+            .as_str()
+            .with_context(|| format!("Missing {key}"))?;
+        ensure!(
+            !text.trim().is_empty() && !text.chars().any(char::is_control),
+            "Invalid {key}"
+        );
+        Ok(text.to_owned())
+    }
+
+    fn server_version(&self, target: &Target) -> Result<String> {
+        let mut args = scoped_args(target, false);
+        args.extend(["get".into(), "--raw=/version".into()]);
+        let output = self.run(&args, Duration::from_secs(8))?;
+        let version: Value =
+            serde_json::from_str(&output).context("Invalid Kubernetes API server version")?;
+        Self::info_text(&version, "gitVersion")
     }
 
     fn overview_inventory(
@@ -2667,7 +2699,8 @@ esac"#,
         let calls = gate.path().join("calls");
         let (_dir, backend) = fake_backend(&format!(
             "printf '%s\\n' \"$1\" >> '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; printf sensitive-output; sleep 0.1; exit \"$1\"",
-            calls.display(), release.display()
+            calls.display(),
+            release.display()
         ));
         let log = backend.command_log.clone();
         let task = thread::spawn(move || {
@@ -2768,11 +2801,143 @@ esac"#,
         assert!(partial.pods.is_partial());
         assert_eq!(partial.pods.data().unwrap().total, 100);
         assert!(matches!(partial.events, Availability::Available { .. }));
-        assert_eq!(partial.progress(), (3, 6));
+        assert_eq!(partial.progress(), (3, 8));
         let Response::Overview(final_snapshot) = reply.response else {
             panic!("Expected overview");
         };
-        assert_eq!(final_snapshot.progress(), (6, 6));
+        assert_eq!(final_snapshot.progress(), (8, 8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overview_cluster_info_uses_selected_context_and_does_not_delay_health_panels() {
+        let gate = tempfile::tempdir().unwrap();
+        let started = gate.path().join("version-started");
+        let release = gate.path().join("release");
+        let calls = gate.path().join("calls");
+        let script = format!(
+            r#"printf '%s\n' "$*" >> '{calls}'
+            case "$*" in
+                *'config view --minify'*)
+                    printf '%s' '{{"contexts":[{{"name":"other","context":{{"cluster":"wrong-cluster"}}}},{{"name":"chosen","context":{{"cluster":"actual-cluster"}}}}]}}' ;;
+                *'--raw=/version'*)
+                    touch '{started}'
+                    while [ ! -f '{release}' ]; do sleep 0.02; done
+                    printf '%s' '{{"gitVersion":"v1.35.4-provider.1"}}' ;;
+                *) printf '%s' '{{"items":[]}}' ;;
+            esac"#,
+            calls = calls.display(),
+            started = started.display(),
+            release = release.display(),
+        );
+        let (_dir, mut backend) = fake_backend(&script);
+        backend.kubeconfig = Some("/selected/config".into());
+        let (sender, updates) = tokio::sync::watch::channel(None);
+        backend.overview_updates = Some(sender);
+        let handle = thread::spawn(move || {
+            backend.execute(Request::Overview {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: Some("apps".into()),
+                },
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let partial = updates.borrow().clone();
+        let waiting_for_version = !handle.is_finished();
+        std::fs::write(&release, b"continue").unwrap();
+        let reply = handle.join().unwrap().unwrap();
+        assert!(waiting_for_version);
+        let partial =
+            partial.expect("Health panels must publish before the version query completes");
+        assert_eq!(partial.cluster.name.data().unwrap(), "actual-cluster");
+        assert!(partial.cluster.version.is_loading());
+        assert!(matches!(partial.nodes, Availability::Available { .. }));
+        assert!(matches!(partial.pods, Availability::Available { .. }));
+        assert!(matches!(partial.events, Availability::Available { .. }));
+        assert!(matches!(partial.live.nodes, Availability::Available { .. }));
+        assert!(matches!(partial.live.pods, Availability::Available { .. }));
+        assert_eq!(partial.progress(), (7, 8));
+        let Response::Overview(snapshot) = reply.response else {
+            panic!("Expected Overview");
+        };
+        assert_eq!(
+            snapshot.cluster.version.data().unwrap(),
+            "v1.35.4-provider.1"
+        );
+        let calls = std::fs::read_to_string(calls).unwrap();
+        let metadata: Vec<_> = calls
+            .lines()
+            .filter(|line| line.starts_with("config ") || line.contains("--raw=/version"))
+            .collect();
+        assert_eq!(metadata.len(), 2);
+        assert!(metadata.iter().all(|line| line.contains("--context=chosen")
+            && line.contains("--kubeconfig /selected/config")
+            && !line.contains("--namespace")
+            && !line.contains("--all-namespaces")));
+        assert!(!calls.contains("version -o"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_api_server_version_keeps_cluster_identity_and_health_data() {
+        let (_dir, backend) = fake_backend(
+            r#"case "$*" in
+                *'config view --minify'*)
+                    printf '%s' '{"contexts":[{"name":"chosen","context":{"cluster":"actual-cluster"}}]}' ;;
+                *'--raw=/version'*) printf 'Forbidden version endpoint' >&2; exit 1 ;;
+                *) printf '%s' '{"items":[]}' ;;
+            esac"#,
+        );
+        let reply = backend
+            .execute(Request::Overview {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: None,
+                },
+            })
+            .unwrap();
+        let Response::Overview(snapshot) = reply.response else {
+            panic!("Expected Overview")
+        };
+        assert_eq!(snapshot.cluster.name.data().unwrap(), "actual-cluster");
+        assert!(
+            snapshot
+                .cluster
+                .version
+                .reason()
+                .unwrap()
+                .contains("Forbidden version endpoint")
+        );
+        assert!(matches!(snapshot.nodes, Availability::Available { .. }));
+        assert!(matches!(snapshot.events, Availability::Available { .. }));
+        assert_eq!(snapshot.progress(), (8, 8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_server_version_requires_a_nonempty_server_git_version() {
+        let target = Target {
+            context: "chosen".into(),
+            namespace: None,
+        };
+        for output in [
+            "{}",
+            r#"{"clientVersion":{"gitVersion":"v9.9.9"}}"#,
+            r#"{"gitVersion":42}"#,
+            r#"{"gitVersion":""}"#,
+            r#"{"gitVersion":"v1.2\n3"}"#,
+            "not json",
+        ] {
+            let (_dir, backend) = fake_backend(&format!("printf '%s' '{output}'"));
+            assert!(
+                backend.server_version(&target).is_err(),
+                "Accepted {output}"
+            );
+        }
     }
 
     #[cfg(unix)]

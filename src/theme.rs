@@ -7,6 +7,11 @@ pub enum Theme {
     Light,
     Dracula,
     Gruvbox,
+    TokyoNight,
+    CatppuccinMocha,
+    CatppuccinLatte,
+    RosePine,
+    Nord,
 }
 
 pub const BASE: [Color; 12] = [
@@ -25,7 +30,17 @@ pub const BASE: [Color; 12] = [
 ];
 
 impl Theme {
-    pub const ALL: [Self; 4] = [Self::Dark, Self::Light, Self::Dracula, Self::Gruvbox];
+    pub const ALL: [Self; 9] = [
+        Self::Dark,
+        Self::Light,
+        Self::Dracula,
+        Self::Gruvbox,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::RosePine,
+        Self::Nord,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -33,6 +48,11 @@ impl Theme {
             Self::Light => "Light",
             Self::Dracula => "Dracula",
             Self::Gruvbox => "Gruvbox",
+            Self::TokyoNight => "Tokyo Night",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::RosePine => "Rose Pine",
+            Self::Nord => "Nord",
         }
     }
 
@@ -80,6 +100,76 @@ impl Theme {
                 (184, 187, 38),
                 (66, 57, 34),
                 (211, 134, 155),
+            ],
+            Self::TokyoNight => [
+                (26, 27, 38),
+                (31, 35, 53),
+                (65, 72, 104),
+                (192, 202, 245),
+                (169, 177, 214),
+                (125, 207, 255),
+                (255, 158, 100),
+                (40, 52, 87),
+                (41, 46, 66),
+                (158, 206, 106),
+                (61, 44, 45),
+                (187, 154, 247),
+            ],
+            Self::CatppuccinMocha => [
+                (24, 24, 37),
+                (30, 30, 46),
+                (88, 91, 112),
+                (205, 214, 244),
+                (166, 173, 200),
+                (137, 220, 235),
+                (250, 179, 135),
+                (69, 71, 90),
+                (49, 50, 68),
+                (166, 227, 161),
+                (69, 58, 64),
+                (203, 166, 247),
+            ],
+            Self::CatppuccinLatte => [
+                (220, 224, 232),
+                (239, 241, 245),
+                (140, 143, 161),
+                (76, 79, 105),
+                (108, 111, 133),
+                (0, 115, 124),
+                (155, 72, 0),
+                (188, 208, 228),
+                (204, 208, 218),
+                (39, 113, 28),
+                (242, 225, 209),
+                (114, 55, 169),
+            ],
+            Self::RosePine => [
+                (25, 23, 36),
+                (31, 29, 46),
+                (82, 79, 103),
+                (224, 222, 244),
+                (179, 176, 201),
+                (156, 207, 216),
+                (246, 193, 119),
+                (64, 61, 82),
+                (42, 39, 63),
+                (167, 208, 185),
+                (65, 47, 53),
+                (196, 167, 231),
+            ],
+            Self::Nord => [
+                (36, 41, 51),
+                (46, 52, 64),
+                (76, 86, 106),
+                (236, 239, 244),
+                (184, 195, 212),
+                (136, 192, 208),
+                (235, 203, 139),
+                (67, 76, 94),
+                (59, 66, 82),
+                (163, 190, 140),
+                (65, 58, 50),
+                (180, 142, 173),
             ],
         };
         colors.map(|(r, g, b)| Color::Rgb(r, g, b))

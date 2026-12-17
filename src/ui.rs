@@ -405,6 +405,7 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
             [Constraint::Percentage(58), Constraint::Percentage(42)]
         })
         .split(body);
+        let configured = app.views_config.resource(app.kind, &app.custom_type);
         let visible = app.visible();
         let rows = visible.iter().map(|resource| {
             let color = match resource.status.as_str() {
@@ -412,11 +413,27 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                 | "UpToDate" => Color::Rgb(126, 223, 167),
                 _ => ORANGE,
             };
-            let mut cells = vec![
-                Line::from(resource.identity()),
-                Line::styled(resource.status.clone(), Style::default().fg(color)),
-            ];
-            if app.kind == Kind::Nodes {
+            let mut cells = if let Some(view) = configured {
+                view.columns
+                    .iter()
+                    .map(|column| {
+                        let style = if column.is(crate::views::Builtin::Status) {
+                            Style::default().fg(color)
+                        } else if column.is(crate::views::Builtin::InternalIp) {
+                            Style::default().fg(ACCENT)
+                        } else {
+                            Style::default()
+                        };
+                        Line::styled(column.resource(resource), style)
+                    })
+                    .collect()
+            } else {
+                vec![
+                    Line::from(resource.identity()),
+                    Line::styled(resource.status.clone(), Style::default().fg(color)),
+                ]
+            };
+            if configured.is_none() && app.kind == Kind::Nodes {
                 let ips: Vec<_> = resource.raw["status"]["addresses"]
                     .as_array()
                     .into_iter()
@@ -432,9 +449,9 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                     },
                     Style::default().fg(ACCENT),
                 ));
-            } else if app.kind == Kind::Network {
+            } else if configured.is_none() && app.kind == Kind::Network {
                 cells.push(Line::from(resource.summary.clone()));
-            } else if app.kind == Kind::Argo {
+            } else if configured.is_none() && app.kind == Kind::Argo {
                 cells.push(Line::from(
                     resource.raw["kind"]
                         .as_str()
@@ -469,7 +486,15 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
             },
             filter
         );
-        let (widths, headers) = if app.kind == Kind::Nodes {
+        let (widths, headers) = if let Some(view) = configured {
+            (
+                view_widths(view),
+                view.columns
+                    .iter()
+                    .map(crate::views::Column::header)
+                    .collect(),
+            )
+        } else if app.kind == Kind::Nodes {
             (
                 vec![
                     Constraint::Min(18),
@@ -870,22 +895,105 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         );
         area = sections[1];
     }
-    if area.height >= 12 {
-        let parts = Layout::vertical([Constraint::Length(3), Constraint::Min(0)])
-            .spacing(1)
-            .split(area);
+    let card_height = 5;
+    let dashboard_height = card_height * 2 + 8;
+    let fields = [
+        format!("Context: {}", app.target.context),
+        format!("Cluster: {}", cluster_info_value(&overview.cluster.name)),
+        format!(
+            "Kubernetes: {}",
+            cluster_info_value(&overview.cluster.version)
+        ),
+    ];
+    let mut info_lines = vec![Line::default()];
+    let width = usize::from(area.width.saturating_sub(2));
+    for field in fields {
+        let line = info_lines.last_mut().expect("Cluster info has a line");
+        if line.width() > 0 && line.width() + 3 + Line::from(field.as_str()).width() > width {
+            info_lines.push(Line::from(field));
+        } else {
+            if line.width() > 0 {
+                line.spans.push(Span::raw(" · "));
+            }
+            line.spans.push(Span::raw(field));
+        }
+    }
+    let info_height = info_lines.len() as u16 + 2;
+    let bordered = area.height > dashboard_height + 4 + info_height;
+    let parts = Layout::vertical([
+        Constraint::Length(if bordered { info_height } else { 1 }),
+        Constraint::Min(0),
+    ])
+    .spacing(u16::from(bordered))
+    .split(area);
+    if bordered {
         frame.render_widget(
-            Paragraph::new(component_summary(&overview.components))
+            Paragraph::new(info_lines)
                 .style(Style::default().fg(ACCENT))
-                .block(block(" DETECTED COMPONENTS · workload scope · i details ")),
+                .block(block(if app.demo {
+                    " CLUSTER INFO · API server · DEMO "
+                } else {
+                    " CLUSTER INFO · API server "
+                })),
+            parts[0],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Kubernetes: {} · Cluster: {}{}",
+                cluster_info_value(&overview.cluster.version),
+                cluster_info_value(&overview.cluster.name),
+                if app.demo { " · DEMO" } else { "" },
+            ))
+            .style(Style::default().fg(ACCENT)),
+            parts[0],
+        );
+    }
+    area = parts[1];
+    if area.height >= 12 {
+        let gap = u16::from(area.height >= dashboard_height + 4);
+        let reserved = if area.height >= dashboard_height + 3 {
+            dashboard_height
+        } else {
+            8
+        };
+        let lines = component_lines(
+            &overview.components,
+            area.width.saturating_sub(2),
+            usize::from(area.height.saturating_sub(reserved + 2 + gap)),
+        );
+        let title = overview.components.data().map_or_else(
+            || " DETECTED COMPONENTS · i details ".into(),
+            |components| {
+                format!(
+                    " DETECTED COMPONENTS · {} {} · i all/evidence ",
+                    components.len(),
+                    if overview.components.is_loading() {
+                        "loaded"
+                    } else {
+                        "detected"
+                    },
+                )
+            },
+        );
+        let parts = Layout::vertical([
+            Constraint::Length(lines.len() as u16 + 2),
+            Constraint::Min(0),
+        ])
+        .spacing(gap)
+        .split(area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(ACCENT))
+                .block(block(title)),
             parts[0],
         );
         area = parts[1];
     }
-    let card_height = 5;
-    if area.height < card_height * 2 + 8 {
+    if area.height < dashboard_height {
         let body = format!(
-            "OVERVIEW · enlarge terminal for dashboard cards\n\n{}\n{}\n\n6 Metrics · F3 full snapshot",
+            "OVERVIEW · enlarge terminal for dashboard cards\n\n{}\n{}\n\ni components · F3 snapshot · 6 Metrics",
             overview.nodes.data().map_or_else(
                 || unavailable(&overview.nodes),
                 |d| format!("Nodes  {}/{} Ready", d.ready, d.total)
@@ -1092,36 +1200,74 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     );
 }
 
-fn component_summary(section: &Availability<Vec<crate::components::Component>>) -> String {
-    let names = section
-        .data()
-        .map(|components| {
-            components
-                .iter()
-                .map(|component| {
-                    format!(
-                        "{}{}",
-                        component.name,
-                        if component.signal == crate::components::Signal::NamespaceHint {
-                            "?"
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · ")
-        })
-        .unwrap_or_default();
-    if section.is_loading() {
-        format!(" Scanning pods… {names}")
-    } else if let Some(reason) = section.reason() {
-        format!(" Unavailable: {reason}")
-    } else if names.is_empty() {
-        " No matching signals in scanned pods · not proof of absence".into()
+fn cluster_info_value(section: &Availability<String>) -> &str {
+    if let Some(value) = section.data() {
+        value
+    } else if section.is_loading() {
+        "Loading…"
     } else {
-        format!(" {names}")
+        "Unavailable (F3 details)"
     }
+}
+
+fn component_lines(
+    section: &Availability<Vec<crate::components::Component>>,
+    width: u16,
+    max_rows: usize,
+) -> Vec<Line<'static>> {
+    let Some(components) = section.data().filter(|components| !components.is_empty()) else {
+        return vec![Line::from(if section.is_loading() {
+            "Scanning pods…".into()
+        } else if let Some(reason) = section.reason() {
+            format!("Unavailable: {reason}")
+        } else {
+            "No matching signals in scanned pods · not proof of absence".into()
+        })];
+    };
+    let mut rows = Vec::new();
+    if section.is_loading() {
+        rows.push(("PARTIAL · scanning pods…".into(), 0));
+    }
+    let mut row = String::new();
+    let mut count = 0;
+    let mut row_width = 0;
+    for component in components {
+        let name = format!(
+            "{}{}",
+            component.name,
+            if component.signal == crate::components::Signal::NamespaceHint {
+                "?"
+            } else {
+                ""
+            }
+        );
+        let name_width = Line::raw(&name).width();
+        if count > 0 && row_width + 3 + name_width > usize::from(width) {
+            rows.push((std::mem::take(&mut row), count));
+            count = 0;
+            row_width = 0;
+        }
+        if count > 0 {
+            row.push_str(" · ");
+            row_width += 3;
+        }
+        row.push_str(&name);
+        row_width += name_width;
+        count += 1;
+    }
+    rows.push((row, count));
+    if rows.len() > max_rows {
+        rows.truncate(max_rows.saturating_sub(1));
+        let shown = rows.iter().map(|(_, count)| count).sum::<usize>();
+        rows.push((
+            format!(
+                "+{} more · i shows all components",
+                components.len() - shown
+            ),
+            0,
+        ));
+    }
+    rows.into_iter().map(|(row, _)| Line::from(row)).collect()
 }
 
 fn stat_card<T>(
@@ -1224,6 +1370,14 @@ fn capacity_card(
     );
 }
 
+fn view_widths(view: &crate::views::View) -> Vec<Constraint> {
+    let total = view.columns.iter().map(crate::views::Column::weight).sum();
+    view.columns
+        .iter()
+        .map(|column| Constraint::Ratio(column.weight(), total))
+        .collect()
+}
+
 fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
     let Some(snapshot) = &app.metrics else {
         frame.render_widget(
@@ -1262,13 +1416,21 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
                 b.cpu_cores.total_cmp(&a.cpu_cores)
             }
         });
+        let configured = app.views_config.metrics(app.metric_group);
         let rows = rows.iter().map(|row| {
-            Row::new(vec![
-                row.identity(),
-                format!("{:.3}", row.cpu_cores),
-                format!("{:.1}", row.memory_bytes / 1048576.0),
-                format!("{} {}", row.timestamp, row.window),
-            ])
+            Row::new(if let Some(view) = configured {
+                view.columns
+                    .iter()
+                    .map(|column| column.usage(row, app.metric_group == 1))
+                    .collect()
+            } else {
+                vec![
+                    row.identity(),
+                    format!("{:.3}", row.cpu_cores),
+                    format!("{:.1}", row.memory_bytes / 1048576.0),
+                    format!("{} {}", row.timestamp, row.window),
+                ]
+            })
         });
         let title = format!(
             " METRICS SERVER · {} · t group · s sort {} ",
@@ -1279,21 +1441,29 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
             },
             if app.metric_sort_memory { "RAM" } else { "CPU" }
         );
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Percentage(42),
-                Constraint::Length(9),
-                Constraint::Length(12),
-                Constraint::Min(10),
-            ],
-        )
-        .header(
-            Row::new(["NAME", "CPU cores", "RAM MiB", "SAMPLE / WINDOW"])
-                .style(Style::default().fg(MUTED)),
-        )
-        .block(block(title))
-        .row_highlight_style(Style::default().bg(BORDER).fg(ACCENT));
+        let (widths, headers) = if let Some(view) = configured {
+            (
+                view_widths(view),
+                view.columns
+                    .iter()
+                    .map(crate::views::Column::header)
+                    .collect(),
+            )
+        } else {
+            (
+                vec![
+                    Constraint::Percentage(42),
+                    Constraint::Length(9),
+                    Constraint::Length(12),
+                    Constraint::Min(10),
+                ],
+                vec!["NAME", "CPU cores", "RAM MiB", "SAMPLE / WINDOW"],
+            )
+        };
+        let table = Table::new(rows, widths)
+            .header(Row::new(headers).style(Style::default().fg(MUTED)))
+            .block(block(title))
+            .row_highlight_style(Style::default().bg(BORDER).fg(ACCENT));
         let mut state = TableState::default().with_selected(Some(app.selected));
         frame.render_stateful_widget(table, parts[0], &mut state);
     } else {
@@ -1394,7 +1564,7 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
     let area = match modal {
-        Modal::Themes { .. } => popup(bounds, 62, 9),
+        Modal::Themes { .. } => popup(bounds, 62, crate::theme::Theme::ALL.len() as u16 + 4),
         Modal::Session { .. } => popup(bounds, 110, bounds.height.saturating_sub(2)),
         Modal::Confirm { .. } => popup(bounds, 90, 18),
         Modal::Actions { items, .. }
@@ -1924,7 +2094,10 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
                 Paragraph::new(content)
                     .wrap(Wrap { trim: false })
                     .scroll((*scroll, 0))
-                    .block(block(format!(" {title} · Esc close · ↑↓ scroll "))),
+                    .block(
+                        block(format!(" {title} · Esc close · ↑↓ scroll "))
+                            .title_bottom(" PgUp/PgDn scroll · Home/End jump "),
+                    ),
                 area,
             );
         }
@@ -2223,6 +2396,85 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn configured_views_render_only_requested_columns_in_order_at_multiple_widths() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('3'),
+        ));
+        app.views_config =
+            crate::views::Config::parse("views:\n  pods: {columns: [STATUS, READY, NAME]}")
+                .unwrap();
+        app.rows = crate::model::resources(Kind::Pods, serde_json::json!({"items":[{
+            "kind":"Pod","apiVersion":"v1","metadata":{"name":"api","namespace":"apps","uid":"pod-1"},
+            "spec":{"containers":[{"name":"web"}]},
+            "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":0}]}
+        }]})).unwrap();
+        app.selected = 0;
+        app.filter.clear();
+        app.modal = None;
+        for width in [65, 130, 320] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let lines = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            let header_index = lines
+                .iter()
+                .position(|line| {
+                    line.contains("STATUS") && line.contains("READY") && line.contains("NAME")
+                })
+                .unwrap();
+            let header = &lines[header_index];
+            assert!(header.find("STATUS").unwrap() < header.find("READY").unwrap());
+            assert!(header.find("READY").unwrap() < header.find("NAME").unwrap());
+            assert!(!header.contains("NAMESPACE"));
+            let row = &lines[header_index + 2];
+            assert!(row.find("Running").unwrap() < row.find("1/1").unwrap());
+            assert!(row.find("1/1").unwrap() < row.find("api").unwrap());
+        }
+    }
+
+    #[test]
+    fn configured_metric_views_hide_unrequested_columns_and_preserve_namespace_values() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('6'),
+        ));
+        app.views_config = crate::views::Config::parse(
+            "views:\n  metrics/namespaces: {columns: [MEMORY, NAMESPACE]}",
+        )
+        .unwrap();
+        app.metric_group = 1;
+        app.modal = None;
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let lines = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(130)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let header_index = lines
+            .iter()
+            .position(|line| line.contains("RAM MiB") && line.contains("NAMESPACE"))
+            .unwrap();
+        assert!(
+            lines[header_index].find("RAM MiB").unwrap()
+                < lines[header_index].find("NAMESPACE").unwrap()
+        );
+        assert!(!lines[header_index].contains("CPU cores"));
+        assert!(lines[header_index + 1].contains("default"));
+        assert!(!lines[header_index + 1].contains("SAMPLE"));
+    }
 
     #[test]
     fn resource_and_inspector_borders_follow_keyboard_focus_without_losing_selection() {
@@ -2687,6 +2939,205 @@ mod tests {
     }
 
     #[test]
+    fn overview_cluster_info_shows_api_server_version_and_explicit_unavailable_states() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.overview.as_mut().unwrap().cluster.name = Availability::Available {
+            data: "actual-cluster".into(),
+        };
+        app.overview.as_mut().unwrap().cluster.version = Availability::Available {
+            data: "v1.35.4".into(),
+        };
+        for (width, height) in [(65, 22), (130, 40), (320, 50)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                text.contains("Kubernetes: v1.35.4"),
+                "Missing server version at {width}x{height}"
+            );
+            assert!(text.contains("Cluster: actual-cluster"));
+            assert!(text.find("Kubernetes:").unwrap() < text.find("DETECTED COMPONENTS").unwrap());
+        }
+        for state in [
+            Availability::Loading,
+            Availability::Unavailable {
+                reason: "Forbidden".into(),
+            },
+        ] {
+            let loading = state.is_loading();
+            app.overview.as_mut().unwrap().cluster.version = state;
+            let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains(if loading {
+                "Kubernetes: Loading"
+            } else {
+                "Kubernetes: Unavailable (F3 details)"
+            }));
+            assert!(text.contains("Cluster: actual-cluster"));
+            assert!(text.contains("CPU UTILIZATION") && text.contains("WARNINGS"));
+            assert!(!text.contains("v1.35.4"));
+        }
+    }
+
+    #[test]
+    fn overview_wraps_components_without_clipping_names_or_hiding_dashboard_cards() {
+        let names = [
+            "Alertmanager",
+            "Cert Manager",
+            "Cilium",
+            "Cluster Autoscaler",
+            "Contour",
+            "CoreDNS",
+            "Envoy",
+            "External Secrets",
+            "Fluent Bit",
+            "Gatekeeper",
+            "Grafana",
+            "Janus",
+            "KEDA",
+            "Kapcom",
+            "Kube State Metrics",
+            "Kyverno",
+            "Metrics Server",
+            "Node Problem Detector",
+            "OpenTelemetry",
+            "Pathfinder",
+            "Prometheus",
+            "Velero",
+        ];
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        app.overview.as_mut().unwrap().components = Availability::Available {
+            data: names
+                .iter()
+                .map(|name| crate::components::Component {
+                    name: (*name).into(),
+                    signal: if *name == "Contour" {
+                        crate::components::Signal::NamespaceHint
+                    } else {
+                        crate::components::Signal::Workload
+                    },
+                    evidence: vec![format!("Evidence for {name}")],
+                })
+                .collect(),
+        };
+        for width in [65, 130, 320] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 50)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            for name in names {
+                assert!(
+                    text.contains(name),
+                    "Component {name} clipped at width {width}"
+                );
+            }
+            assert!(text.contains("Contour?"));
+            assert!(text.contains("22 detected"));
+            assert!(text.contains("CPU UTILIZATION") && text.contains("WARNINGS"));
+            assert!(!text.contains("more · i"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(65, 22)).unwrap();
+        terminal
+            .draw(|frame| draw_overview(frame, &app, frame.area()))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("+22 more · i shows all components"));
+        assert!(text.contains("CPU UTILIZATION") && text.contains("WARNINGS"));
+        app.key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('i'),
+        ));
+        assert!(
+            matches!(&app.modal, Some(Modal::Text { body, .. }) if names.iter().all(|name| body.contains(name)))
+        );
+        app.key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::End,
+        ));
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("Evidence for Velero"));
+        assert!(text.contains("PgUp/PgDn"));
+    }
+
+    #[test]
+    fn component_overflow_keeps_partial_counts_and_unavailable_states_explicit() {
+        let section = Availability::Partial {
+            data: [
+                "Cluster Autoscaler",
+                "Node Problem Detector",
+                "Kube State Metrics",
+            ]
+            .into_iter()
+            .map(|name| crate::components::Component {
+                name: name.into(),
+                signal: crate::components::Signal::Workload,
+                evidence: vec![],
+            })
+            .collect(),
+        };
+        let lines = component_lines(&section, 25, 3);
+        let text = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("PARTIAL") && text.contains("Cluster Autoscaler"));
+        assert!(text.contains("+2 more"));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.width() <= 25 || line.to_string().contains("more · i"))
+        );
+        let loading = component_lines(&Availability::Loading, 63, 1);
+        assert!(loading[0].to_string().contains("Scanning"));
+        let unavailable = component_lines(
+            &Availability::Unavailable {
+                reason: "Forbidden".into(),
+            },
+            63,
+            1,
+        );
+        assert!(
+            unavailable[0]
+                .to_string()
+                .contains("Unavailable: Forbidden")
+        );
+        let empty = component_lines(&Availability::Available { data: vec![] }, 63, 1);
+        assert!(empty[0].to_string().contains("not proof of absence"));
+    }
+
+    #[test]
     fn partial_overview_animates_pending_panels_without_hiding_ready_data() {
         let mut app = App::new(None, true, None);
         app.start(Some("demo-europe".into()));
@@ -2705,7 +3156,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(first.contains("1/6 sources checked"));
+        assert!(first.contains("1/8 sources checked"));
         assert!(first.contains("2 / 2"));
         assert!(first.contains("WARNING EVENTS · pending"));
         assert!(first.contains("1600 loaded"));
@@ -2757,7 +3208,19 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect::<String>();
-                for expected in ["THEME", "Dark", "Light", "Dracula", "Gruvbox", "Esc revert"] {
+                for expected in [
+                    "THEME",
+                    "Dark",
+                    "Light",
+                    "Dracula",
+                    "Gruvbox",
+                    "Tokyo Night",
+                    "Catppuccin Mocha",
+                    "Catppuccin Latte",
+                    "Rose Pine",
+                    "Nord",
+                    "Esc revert",
+                ] {
                     assert!(
                         text.contains(expected),
                         "Missing {expected} at {width}x{height}"

@@ -14,6 +14,7 @@ For an English code walkthrough, including example request flows and extension p
 | `src/app.rs` | TUI state and navigation, requests, cancellation, and results |
 | `src/ui.rs` | Ratatui rendering: cards, tables, inspector, charts, and modals |
 | `src/theme.rs` | Per-view palettes, preview selection, and UI-only color translation preserving PTY colors |
+| `src/views.rs` | Validated local YAML column layouts and loaded-resource/metric cell extraction |
 | `src/command_log.rs` | Bounded in-memory invocation lifecycle records and redacted command previews |
 | `src/sessions.rs` | Exec/forward/utility-pod forms and validated kubectl argument plans |
 | `src/inspector.rs` | Readable resource descriptions derived from the loaded JSON |
@@ -57,7 +58,9 @@ The Network type selector is a local filter over the loaded inventory, composed 
 
 The optional Ctrl+L command panel occupies up to six body rows before the terminal dock is calculated. Both drawing and PTY resizing use this shared layout. Its per-worker/App watch-backed ring retains at most 100 records regardless of panel visibility, so there is no queued logging backlog. Runner spans publish start and completion outcomes with duration; interrupted processes use typed cancellation/timeout classification. Managed PTYs keep their own spans through exit or closure. Output, environment, and shell keystrokes are excluded; known sensitive arguments and payloads are redacted. This covers application-launched backend commands and terminal sessions, not all subprocesses, credential-plugin internals, or HTTP traffic.
 
-Shift+T previews four per-view themes and supports confirmation or rollback without backend requests. `--theme` controls the initial palette; it does not persist interactive changes. Base widget swatches are translated after rendering, excluding the embedded terminal screen so indexed and truecolor output remain unchanged. Modal areas are themed after their own rendering to avoid remapping already-themed background cells.
+Shift+T previews nine per-view themes and supports confirmation or rollback without backend requests. `--theme` controls the initial palette; it does not persist interactive changes. Base widget swatches are translated after rendering, excluding the embedded terminal screen so indexed and truecolor output remain unchanged. Modal areas are themed after their own rendering to avoid remapping already-themed background cells.
+
+`views.yaml` optionally configures resource and Metrics Server table columns, loaded before entering the terminal and copied into a new split App. Exact group/version/plural keys override short resource keys; `explorer` provides a generic fallback. Configured cells reuse loaded JSON or existing metric aggregates, with no worker requests. JSON Pointers can select scalar resource fields but cannot execute expressions. Unknown options, duplicate entries/headers, invalid pointers, and oversized configurations fail startup. Unconfigured tables preserve their existing rendering; Overview cards, repository browsing, and the web interface are unchanged.
 
 The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo and web paths cannot create utility sessions.
 
@@ -103,8 +106,18 @@ The backend publishes a snapshot after each source, in this order:
 4. Pod summary.
 5. Deployment summary.
 6. Pod metrics.
+7. Cluster name from the selected, minified kubeconfig context.
+8. Kubernetes API server `gitVersion` from the selected context's `/version`.
 
 Reads are sequential; the improvement is publishing results per source, not launching all queries simultaneously. Nodes and CPU/RAM are prioritized so large workload lists do not hide basic information.
+
+Cluster identity and version have separate availability states and 5 s/8 s command
+timeouts. They run last so slow metadata queries do not hold back health panels.
+The version is never inferred from local kubectl or kubelet versions. Failed
+identity/version reads do not discard other data, and cancellation finalizes
+their pending states along with the other sources. Both interfaces expose the
+metadata; the TUI uses an adaptive info band with errors available in the F3 JSON
+snapshot.
 
 The progress counter reports **sources that have finished**, including those that finished with an error. It does not estimate the percentage of resources downloaded or the remaining time. Animation continues between network updates.
 
@@ -146,6 +159,16 @@ Panels already received remain available. Pending panels move to an explicit can
 
 Navigation shortcuts during a read are not discarded: they retain the latest requested key, cancel the previous query, and apply that navigation once the worker confirms completion. A mutation is never replayed this way.
 
+### Custom links and browser worker
+
+Shift+L opens a local bookmark menu with Personal, Global, and Cluster tabs. Personal/global arrays remain independent, while Cluster combines exact or unambiguously matched context links with discovered HTTPProxy entries. Exact keys replace the wildcard context list rather than extending it. Tab/Shift+Tab and Left/Right change the category and reset the query/selection. This is local categorization, not automatic sharing.
+
+The JSON is separate from SSH routes; both reuse `config.rs` for paths and pattern matching. `links::Config` loads once at startup, with strict fields, a 64 KiB limit, and HTTP/HTTPS validation excluding embedded credentials. Missing default files are optional; missing explicit overrides and invalid contents are startup errors. Query/fragment syntax is preserved, and config changes require restart. See the [custom links guide](docs/custom-links.md) for user-facing examples and troubleshooting.
+
+In Network, `links.rs` converts loaded Contour HTTPProxy virtual hosts to HTTP/HTTPS root URLs according to their TLS configuration. Hostname validation rejects wildcard/invalid values and reports skipped counts; delegated proxies have no independent link. Deduplication preserves configured Cluster bookmarks over identical discovered URLs without removing Personal/Global entries. Partial inventories are explicitly labelled, and reopening the menu captures newer rows. An already loaded Metrics Grafana URL may also be included.
+
+Desktop browser launch runs in its own worker with a ten-second opener timeout, direct process arguments, and explicit error reporting, independent of Kubernetes reads. Each split App retains its own menu/context. No network call or browser is launched merely by loading configuration or opening the menu; opener success is not a service health or authentication check. Browser execution is disabled in demo and excluded from the web API.
+
 ### Interactive node SSH
 
 The application loads a local context-to-route mapping from `$XDG_CONFIG_HOME/kube-commander/ssh.json`, or `~/.config/kube-commander/ssh.json` when XDG is unset. `--ssh-config` overrides that path. An absent default file leaves SSH unconfigured; unreadable, malformed, or oversized files produce explicit errors. Files are limited to 64 KiB, and unknown fields and invalid users/bastions are rejected. User fields may be omitted to retain SSH's normal login defaults. Exact context keys take precedence over case-sensitive, whole-name `*` patterns. Multiple matching patterns fail explicitly rather than selecting an arbitrary route. There are no built-in corporate hosts, credentials, region mappings, hostname interpolation, or automatic context fallbacks.
@@ -156,7 +179,6 @@ Shift+S opens a single-command form pinned to context/node/UID. Ctrl+S validates
 
 Interactive SSH now opens a destination form: selected Node (fresh UID/InternalIP verification) or explicit manual IP. The manual plan shares transport construction and address validation but bypasses Node reads intentionally; it works while a read is pending or the VM is not registered. Its SSH IP label distinguishes this path. Context, mutation state, demo mode, and the eight-tab limit are checked before launch.
 
-Shift+L opens a local bookmark menu with Personal, Global, and Cluster tabs. Personal/global arrays remain independent, while Cluster combines exact or unambiguously matched context links with discovered HTTPProxy entries. Tab/Shift+Tab and Left/Right change the category and reset the query/selection. This is local categorization, not automatic sharing. Its JSON is separate from SSH routes; both reuse config.rs for paths and pattern matching. It accepts HTTP/HTTPS without embedded credentials and preserves query/fragment syntax. In Network, links.rs also converts loaded Contour HTTPProxy virtual hosts to HTTP/HTTPS root URLs according to their TLS configuration. Hostname validation rejects wildcard/invalid values and reports skipped counts; delegated proxies have no independent link. Deduplication preserves configured bookmarks, and partial inventories are explicitly labelled. Desktop browser launch runs in its own worker with a ten-second opener timeout, direct process arguments, and explicit error reporting, independent of Kubernetes reads. Each split App retains its own menu/context. No network call or browser is launched merely by loading configuration or opening the menu.
 Pressing `s` in Nodes sends an internal-only `SshNode` read to the existing worker. The backend re-reads the node with the pinned context and checks its UID against the selected snapshot before returning fresh metadata and addresses. This request is excluded from HTTP deserialization; the web interface cannot start SSH sessions.
 
 The application selects a valid fresh `InternalIP`, preferring IPv4, and builds an immutable command plan. It does not substitute external IPs. The verified response queues the session immediately, with no typed-name confirmation. Reads and connections are separate operations, not an atomic guarantee against address changes.
@@ -171,7 +193,7 @@ SSH uses the installed clients and existing credentials rather than embedding an
 
 ### Tabbed local shells
 
-Local, SSH, container exec, and port-forward sessions share the PTY engine and an eight-tab limit. `F7` opens the first local shell or toggles resource/terminal focus; `F8` adds a local tab and `F9` lists sessions for focus or explicit stop/close. The internal-only `LocalShell` request retrieves the selected context metadata with `kubectl config view --minify`, without `--raw` or a cluster API query. HTTP deserialization excludes this request.
+Local, SSH, container exec, port-forward, and utility-pod sessions share the PTY engine and an eight-tab limit. `F7` opens the first local shell or toggles resource/terminal focus; `F8` adds a local tab and `F9` lists sessions for focus or explicit stop/close. The internal-only `LocalShell` request retrieves the selected context metadata with `kubectl config view --minify`, without `--raw` or a cluster API query. HTTP deserialization excludes this request.
 
 The local session creates a private temporary kubeconfig overlay containing the initial current-context, cluster/user references, and namespace. The child's `KUBECONFIG` merges this overlay before the original explicit kubeconfig, existing KUBECONFIG paths, or default home configuration. Original files and credential data are not copied or rewritten. All-namespaces listing scope maps to `default` for the shell. The temporary file lives with the session and is removed when it is dropped.
 
@@ -219,7 +241,7 @@ Drain respects PodDisruptionBudgets and does not use `--force`, `--delete-emptyd
 
 Quota updates validate a bounded map of nonnegative quantity strings, re-read the object in its actual namespace, verify UID, and reject concurrent changes to the original spec. A fresh resourceVersion and UID are tested atomically in the JSON Patch that changes only `spec.hard`; server dry-run precedes the real patch, with no force/retry fallback. Status-only changes before the fresh read do not invalidate the editor snapshot. Usage, scopes, and scope selectors are preserved. Both frontends require the exact namespace/name confirmation.
 
-The application uses existing permissions: it does not grant RBAC permissions or elevate privileges. Utility boxes as a separate workflow and Argo mutation actions are not part of this implementation. SSH bastions are configured explicitly as described above.
+The application uses existing permissions: it does not grant RBAC permissions or elevate privileges. Utility-pod creation has a separate RUN/Ctrl+S-confirmed session workflow with resource/runtime bounds; unlike existing-resource actions, its preflight does not read a Pod that has not been created yet. Argo mutation actions are not implemented. SSH bastions are configured explicitly as described above.
 
 ## Read-only Argo inventory
 

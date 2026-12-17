@@ -19,6 +19,7 @@ Actual recordings of `--demo` mode using synthetic data. They do not connect to 
 ![TUI: metric grouping, CPU/RAM sorting, and switching charts and history windows](docs/media/tui-metrics.gif)
 
 Read [CODE_GUIDE.md](CODE_GUIDE.md) for an English walkthrough of the code, or [ARCHITECTURE.md](ARCHITECTURE.md) for the worker, incremental loading, and safeguards.
+For personal dashboards and daily operations bookmarks, see the [custom links setup and troubleshooting guide](docs/custom-links.md).
 
 ## Quick start
 
@@ -42,13 +43,28 @@ Without `--kubeconfig`, `kubectl` uses `KUBECONFIG` or `~/.kube/config`, includi
 
 Authentication plugins must be able to run without interactive input: sign in with your provider before opening the application. The TUI shows the query or page currently loading. Overview queries multiple sources and displays them progressively: nodes and capacity first, then Warning events, then workloads. Events publish each page's latest-20 sample without waiting for the complete list; a later failure preserves that sample as partial. Pending panels animate; progress counts completed sources, including errors, rather than estimating a download percentage. Incomplete inventory counts are labeled `PARTIAL` and increase with each page; they do not represent cluster totals until loading finishes. This can take longer than listing nodes alone, especially with SSO. During a read, `1`-`9`, `Tab`, `c`, and `n` cancel the previous query and honor the requested navigation instead of ignoring the keys. If you press several, only the latest request is retained. Mutations are not interrupted. `Esc` cancels a read; an in-flight Prometheus HTTP request may take up to 8 s to finish. This shortcut does not cancel mutations.
 
+## Local configuration
+
+Private configuration lives on the machine running the application, not in Kubernetes or this repository. By default, files use `$XDG_CONFIG_HOME/kube-commander/`, or `~/.config/kube-commander/` when XDG is unset.
+
+| Setting | Default / startup option | Reference |
+|---|---|---|
+| Personal, global, and cluster bookmarks | `links.json`; override with `--links-config PATH` | [Custom links guide](docs/custom-links.md) |
+| TUI table columns | `views.yaml`; override with `--views-config PATH` | [Configurable views](#configurable-views-tui) |
+| Node SSH/bastion routes | `ssh.json`; override with `--ssh-config PATH` | [Node SSH](#node-ssh) |
+| TUI palette | `--theme dark`; Shift+T previews other themes | [Themes and command log](#themes-and-command-log-tui) |
+| Local repository catalog | Working directory; `--repos --repos-dir PATH` skips cluster selection | [Repository manager](#local-repository-manager) |
+| External editor | `$EDITOR`; Vim when unset | [Repository manager](#local-repository-manager) |
+
+Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. Create/edit files outside the repository and restart to reload them. The application does not save bookmarks, SSH routes, column configuration, or interactive theme changes. Links, SSH, themes, configurable views, repository management, and embedded terminals are TUI features; their TUI-only options cannot be combined with `--web`.
+
 ## Features
 
 | View | Inspection and actions |
 |---|---|
-| Overview (home) | Node/workload health, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
+| Overview (home) | Cluster name/API server version, node/workload health, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
 | Nodes | Readiness, version, cordoned state, readable details, JSON, SSH, cordon, uncordon, and drain |
-| Pods | Namespace, status, readiness, restarts, JSON, and container logs |
+| Pods | Namespace, status, readiness, restarts, JSON, container logs, and TUI container shells/port-forwards |
 | Deployments | Ready/updated replicas, rollout status, JSON, rollout restart, and guarded replica scaling in the TUI |
 | Namespaces | Listing, status, and namespace selection |
 | Metrics | CPU/RAM by node, namespace, and pod; Prometheus history and a Grafana link |
@@ -57,10 +73,24 @@ Authentication plugins must be able to run without interactive input: sign in wi
 | Explorer (TUI) | CRDs and served custom resources, Jobs, CronJobs, Services, PVCs, PVs, and StorageClasses |
 | Network (TUI) | Namespace-scoped hostnames/routes, Services, EndpointSlices, policies, and DNS/Envoy/Contour component evidence; read-only backend tracing |
 | Repositories (TUI) | Local Git repository discovery, file previews, external editing, diffs, and explicitly confirmed file/Git/PR actions |
+| Custom links (TUI) | Personal/global/context bookmarks, loaded HTTPProxy links, and explicit default-browser opening |
+| Terminals and utility pods (TUI) | Local/SSH/exec/forward tabs and explicitly confirmed BusyBox pod creation |
 
 The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Each group count refers to the sample of the 20 most recent Warning events, not the cluster's historical total. Arrow keys select a group, Enter opens the warning, and F3 opens the complete JSON snapshot.
 
-Component detection reuses scanned pods to recognize infrastructure such as KEDA, Karpenter, Cilium, Contour, Grafana, Gatekeeper, Fluent Bit, Shredder, OpenTelemetry, Node Problem Detector, and Alertmanager. Press `i` in Overview to see the complete evidence; `?` marks weaker namespace-only hints. No additional queries are made. These are not authoritative installation or health checks: renamed workloads can be missed, empty namespaces are not scanned through pods, and a selected namespace limits the evidence.
+**Cluster info** appears above detected components in the TUI and near the top of
+the web Overview. It shows the selected context, its cluster name from the
+effective kubeconfig, and the Kubernetes API server's `gitVersion` from
+`kubectl --context=CONTEXT get --raw=/version`. This is not the local kubectl
+version or a node's kubelet version. Identity/version reads run after health and
+metrics panels have published, so they cannot delay those panels in the TUI.
+They have separate loading/error states and bounded 5 s/8 s command timeouts.
+Missing metadata is shown as `Unavailable`, never guessed from the context name
+or node versions; F3 in the TUI includes the error details. On short terminals,
+the info band collapses to one line, prioritizing the Kubernetes version while
+the main header retains the context. Demo metadata is synthetic and marked DEMO.
+
+Component detection reuses scanned pods to recognize infrastructure such as KEDA, Karpenter, Cilium, Contour, Grafana, Gatekeeper, Fluent Bit, Shredder, OpenTelemetry, Node Problem Detector, and Alertmanager. The panel wraps complete component names across as many rows as the available height allows while reserving space for the dashboard. If space is still limited, an explicit `+N more` row replaces hidden names. Press `i` in Overview to see all components and evidence; use Up/Down, PgUp/PgDn, or Home/End to navigate that viewer. `?` marks weaker namespace-only hints, and partial scans show loaded counts rather than complete totals. No additional queries are made. These are not authoritative installation or health checks: renamed workloads can be missed, empty namespaces are not scanned through pods, and a selected namespace limits the evidence.
 
 The right-hand TUI inspector defaults to a readable description with sections for identity, scheduling, capacity, containers, resource requests/limits, conditions, and labels, depending on the resource type. Container failures and unhealthy conditions are highlighted. Details are derived from the resource already loaded; opening the inspector does not issue another Kubernetes query. Press `v` to switch between the description and raw JSON, or `F3` to open the complete JSON in a full-screen viewer. TUI JSON includes syntax colors, logical line numbers, and indentation guides without changing the source document. The resource list, inspector, or terminal receiving keyboard input has a bright border and `ACTIVE` title. Selection is retained but dimmed outside the active list. Right/Left or F6 switches list/inspector focus; F7 switches terminal/resource focus. In split mode, only the active view's focused area is highlighted.
 
@@ -80,13 +110,85 @@ Press **F12** to split into independent left/right views; the right starts with 
 
 A built-in YAML editor and Argo sync/submit/delete actions are not implemented yet.
 
+### Configurable views (TUI)
+
+Choose which columns appear and their left-to-right order with
+`$XDG_CONFIG_HOME/kube-commander/views.yaml` (otherwise
+`~/.config/kube-commander/views.yaml`). Create the directory/file yourself, or
+start with `cargo run -- --views-config /path/to/views.yaml --demo`.
+
+```yaml
+views:
+  v1/pods:
+    columns: [NAME, NAMESPACE, STATUS, READY, RESTARTS, NODE, AGE]
+  v1/nodes:
+    columns: [NAME, STATUS, VERSION, INTERNAL_IP]
+  apps/v1/deployments:
+    columns: [NAME, NAMESPACE, READY, STATUS, AGE]
+  explorer:
+    columns: [IDENTITY, STATUS, SUMMARY]
+  karpenter.sh/v1/nodepools:
+    columns:
+      - NAME
+      - {name: CPU LIMIT, path: /spec/limits/cpu}
+  metrics/pods:
+    columns: [NAME, NAMESPACE, CPU, MEMORY]
+  metrics/namespaces:
+    columns: [NAMESPACE, MEMORY, CPU]
+```
+
+Views without an entry keep their existing columns and widths. Short keys are
+`nodes`, `pods`, `deployments`, `namespaces`, `resourcequotas`, `argo`, `network`,
+and `explorer`. Exact API keys use `version/plural` for core resources or
+`group/version/plural` for grouped resources; they take precedence over a short
+key and also apply when browsing that API through Explorer. Exact API versions
+must match the version being browsed. `explorer` is the fallback for other Explorer
+types. Argo and Network are mixed-resource tables and use their short keys.
+Metrics has separate `metrics/nodes`, `metrics/namespaces`, and `metrics/pods`
+entries, matching the `t` grouping selector.
+
+| Resource column | Value |
+|---|---|
+| `NAME`, `NAMESPACE`, `IDENTITY` | Separate names/scope, or the existing combined namespace/name |
+| `STATUS`, `SUMMARY` | The application's existing normalized state and summary |
+| `TYPE`, `API_VERSION` | Kubernetes kind and API version |
+| `AGE`, `CREATED` | Elapsed whole days/hours/minutes/seconds, or the original creation timestamp |
+| `READY` | Ready/total regular Pod containers, or ready/desired replicas for Deployments, ReplicaSets, StatefulSets, and DaemonSets |
+| `RESTARTS`, `NODE` | Reported regular-container restart total, or assigned Pod node |
+| `INTERNAL_IP`, `VERSION` | Node internal addresses, or its kubelet version (not the API server version) |
+
+Metrics accepts only `NAME`, `NAMESPACE`, `IDENTITY`, `CPU` (cores), `MEMORY` (MiB),
+`SAMPLE`, and `WINDOW`. Namespace aggregates retain the existing reported-pods-only
+scope; they do not have a shared sample window.
+
+Custom resource columns use `{name: HEADER, path: /json/pointer}`. Paths are
+**JSON Pointers**, not JSONPath or shell expressions: escape `/` in a field name
+as `~1`, and `~` as `~0`. For example,
+`/metadata/labels/app.kubernetes.io~1name` reads that label. Only scalar values
+are expanded; arrays and objects display `[array]` and `{object}`. Missing,
+null, or inapplicable values display `-`; AGE also displays `-` for an invalid
+or future timestamp.
+
+Configuration is local, loaded once at startup, and shared by both split panes.
+Restart after editing. This changes presentation only: it does not fetch more
+resources, change filtering/selection, alter Overview cards, or configure the
+repository browser, inspector, terminals, or web interface. Configured widths
+adapt proportionally to the available space; narrow panes may truncate cell
+text, so choose fewer columns or enlarge the terminal.
+
+This is not a full K9s `views.yaml` importer: sorting, `sortColumn`, `AGE|RW`,
+plugins, and shell commands are not supported. Existing sort behavior remains
+unchanged. Files are limited to 64 KiB and each entry to 1-16 uniquely named
+columns. Unknown options/columns, invalid paths, and duplicate view names are
+startup errors rather than silently ignored configuration.
+
 ### Themes and command log (TUI)
 
-Press **Shift+T** outside terminal/form/filter input to choose **Dark**, **Light**, **Dracula**, or **Gruvbox**. Arrows or Tab preview immediately; Enter keeps the selection and Esc restores the previous theme. Each split view can use a different theme; a new right view inherits the left theme. Embedded terminal contents keep their original colors, including ANSI output. The selection lasts for the session; start with `cargo run -- --theme gruvbox` to choose a startup theme (default: `dark`).
+Press **Shift+T** outside terminal/form/filter input to choose **Dark**, **Light**, **Dracula**, **Gruvbox**, **Tokyo Night**, **Catppuccin Mocha**, **Catppuccin Latte**, **Rose Pine**, or **Nord**. Arrows or Tab preview immediately; Enter keeps the selection and Esc restores the previous theme. Each split view can use a different theme; a new right view inherits the left theme. Embedded terminal contents keep their original colors, including ANSI output. The selection lasts for the session; start with `cargo run -- --theme tokyo-night` or `cargo run -- --theme catppuccin-mocha` to choose a startup theme (default: `dark`). Other CLI values are `light`, `dracula`, `gruvbox`, `catppuccin-latte`, `rose-pine`, and `nord`. Palettes adapt the named styles for readable UI text; Latte provides another light option.
 
 Press **Ctrl+L** outside terminal/form/filter input to toggle a compact command log below the main area. Each view retains the latest 100 application command attempts in memory, including while the panel is hidden. It shows a UTC timestamp, elapsed duration, a command preview, and `RUN`, `OK`, `ERROR`, `CANCEL`, `TIMEOUT`, or `STOPPED`. The panel follows the newest entries; it is not a persistent audit log. Backend `kubectl`, Git, and `gh` invocations and managed terminal sessions are covered. Known sensitive arguments, mutation payloads, commit/PR text, URLs, and pagination query values are redacted; SSH route/remote-command arguments and local-shell input are omitted. Output, environment values, credential-plugin internals, external editors/browser launches, and Prometheus HTTP requests are not logged. Arbitrary names/paths can still appear in previews; review before sharing. Ctrl+L retains its normal shell behavior with terminal focus.
 
-Logs are a **snapshot**, not a stream: up to 300 lines per container, with timestamps and prefixes. At most 256 KiB is requested per container; a response is limited to 4 MiB of output. Resource lists use real Kubernetes pagination with `continue` tokens: they start at 100 resources per page and reduce that size if a page exceeds 4 MiB. The complete list can exceed 4 MiB, up to 128 MiB / 100,000 resources. `managedFields` are omitted, as in a normal kubectl listing. An oversized individual response or an expired token is shown as an error. Rows already received by the TUI are retained and labeled `PARTIAL`, never presented as a complete list.
+**Container logs (`l`)** are a snapshot, not a stream: up to 300 lines per container, with timestamps and prefixes. At most 256 KiB is requested per container; a response is limited to 4 MiB of output. Resource lists use real Kubernetes pagination with `continue` tokens: they start at 100 resources per page and reduce that size if a page exceeds 4 MiB. The complete list can exceed 4 MiB, up to 128 MiB / 100,000 resources. `managedFields` are omitted, as in a normal kubectl listing. An oversized individual response or an expired token is shown as an error. Rows already received by the TUI are retained and labeled `PARTIAL`, never presented as a complete list.
 
 ## Live metrics and history
 
@@ -138,7 +240,7 @@ If Prometheus requires authentication, provide the bearer token through `KUBE_CO
 | `n` | Search and select a namespace |
 | `a` | All namespaces; opens Pods |
 | `Enter` / `F3` | Full JSON; in Namespaces, `Enter` selects the namespace |
-| `Space` / `F2` | Action menu |
+| `Space` / `F2` | Action menu, including utility-pod creation with `RUN` and Ctrl+S |
 | `v` | Toggle readable description / raw JSON in the TUI inspector |
 | `o` | Load relationships into the inspector for the selected resource |
 | `F4` | Effective permission rules in the resource's namespace, or the selected namespace/default |
@@ -186,7 +288,9 @@ Press `e` on a text file to use `$EDITOR`. When unset, Vim starts in non-compati
 
 Space/F2 opens actions for creating an empty file, staging one selected file, creating/switching a branch, committing existing staged changes, pushing to an existing remote, or creating a PR with an explicit base/title/body/draft choice. Tab selects form fields; type `RUN` in the confirmation field and press Ctrl+S to execute. Esc cancels. New files never overwrite existing files, directory staging is rejected, commit does not stage implicitly, push does not force, and PR creation does not push or merge. Git identity/hooks and existing `gh` authentication are used. These are local operations with your permissions, disabled in demo and the web API.
 
-### Personal and cluster links
+### Custom links: Personal, Global, and Cluster
+
+The [custom links guide](docs/custom-links.md) covers first-time setup, daily operations examples, exact/wildcard precedence, validation, browser requirements, and troubleshooting.
 
 Press **Shift+L** in any resource view, including Network, to browse three tabs: **Personal**, **Global**, and **Cluster**. Tab/Shift+Tab or Right/Left changes tabs, clearing the search and selection. Type to filter names/URLs within the active tab, use Up/Down to select, and Enter to request opening in your default browser. Esc closes the menu. Personal holds your bookmarks, Global holds team/common bookmarks, and Cluster combines configured context links with discovered HTTPProxy links. These categories are local configuration, not an automatic sharing/synchronization service. Network opens Cluster by default; other views open the first populated tab. Each split view uses its own context. Links do not trigger Kubernetes queries or cancel an ongoing read. Browser login uses your existing session. Opening is explicit, asynchronous, and disabled in demo mode; opener failures are displayed.
 
@@ -213,13 +317,13 @@ The local configuration is `~/.config/kube-commander/links.json` (or `$XDG_CONFI
 }
 ```
 
-Context keys use the same case-sensitive, whole-name `*` matching as SSH: exact entries override patterns, and multiple matching patterns produce an error. Global links remain available without a context. URLs must be absolute HTTP/HTTPS without embedded username/password; do not include credentials or access tokens. Query parameters and fragments are allowed. A Grafana URL already loaded by Metrics is included when not already configured. These bookmarks do not configure Prometheus collection.
+Context keys use the same case-sensitive, whole-name `*` matching as SSH: exact entries replace the matching pattern's entire context list, and multiple matching patterns produce an error. Personal and Global links remain available without a context. URLs must be absolute HTTP/HTTPS without embedded username/password; do not include credentials or access tokens. Query parameters and fragments are allowed. A Grafana URL already loaded by Metrics is included when not already configured. These bookmarks do not configure Prometheus collection.
 
 In **Network**, Shift+L also includes **NETWORK** links from loaded Contour HTTPProxy `spec.virtualhost.fqdn` values, with namespace/resource provenance. TLS configuration selects `https://`; otherwise the link uses `http://`. Links open the host root `/`, not guessed application paths. Configured context bookmarks take precedence for identical URLs within Cluster; the same URL can still appear independently in Personal or Global. Namespace scope is the loaded Network inventory; text/type filters do not hide links. During loading, the menu labels its snapshot PARTIAL; close and reopen L to include newly arrived pages. Delegated proxies without a virtual host produce no link; wildcard/invalid hostnames are skipped with a count. No DNS or connectivity check is performed, and nothing opens until you select a link and press Enter.
 
 ### Tabbed local console
 
-`F7` opens a full local `$SHELL -i` in the lower panel, or toggles focus between an existing terminal and resources. `F8` adds a local tab; up to eight local/SSH/exec/port-forward tabs can coexist. With terminal focus, `Ctrl+PgUp/PgDn` switches tabs, `Ctrl+C` interrupts the terminal command, Esc reaches terminal programs, and `Ctrl+]` closes the selected tab. `F9` lists sessions with their context, target, and state; Enter focuses a session and Delete stops/closes it. Quitting the TUI closes its managed terminal sessions.
+`F7` opens a full local `$SHELL -i` in the lower panel, or toggles focus between an existing terminal and resources. `F8` adds a local tab; up to eight local/SSH/exec/port-forward/utility tabs can coexist. With terminal focus, `Ctrl+PgUp/PgDn` switches tabs, `Ctrl+C` interrupts the terminal command, Esc reaches terminal programs, and `Ctrl+]` closes the selected tab. `F9` lists sessions with their context, target, and state; Enter focuses a session and Delete stops/closes it. Quitting the TUI closes its managed terminal sessions.
 
 Each local tab starts with the selected context and namespace using a private temporary kubeconfig overlay merged with the original configuration. The original files are not changed and cluster credentials are not copied into the overlay. If the application is listing all namespaces, the shell starts in `default`; use `kubectl -A` explicitly. The overlay is deleted when the session is dropped.
 
@@ -237,7 +341,7 @@ Context and namespace are explicit process arguments and remain fixed when you s
 
 ### BusyBox utility pods (TUI)
 
-Use **Space/F2 → Create utility pod (BusyBox)**, including on an empty resource list. Select a live context first. The form prefills the selected object's namespace (or selected Namespace), otherwise the current namespace or explicit `default`. Edit the namespace, generated unique name, and image; type **RUN** in the confirmation field and press **Ctrl+S** to create and attach. Esc cancels without creating anything. Creation is disabled in demo mode and unavailable through the web API. It requires your existing RBAC permissions and remains subject to registry, admission, and PodSecurity policies; failures stay visible in the UTILITY tab.
+Use **Space/F2 → Create utility pod (BusyBox)**, including on an empty resource list. Select a live context first. The form prefills the selected object's namespace (or selected Namespace), otherwise the current namespace or explicit `default`. Edit the namespace, randomly generated name, and image; type **RUN** in the confirmation field and press **Ctrl+S** to create and attach. Esc cancels without creating anything. Creation is disabled in demo mode and unavailable through the web API. It requires your existing RBAC permissions and remains subject to registry, admission, and PodSecurity policies; failures stay visible in the UTILITY tab.
 
 The default image is `busybox:1.37`, with `/bin/sh -i`, `wget`, and `nslookup` (not `curl`). Use an organization-approved image containing `/bin/sh` if required. For example, inside the pod:
 
@@ -247,7 +351,9 @@ wget -qO- http://YOUR_SERVICE.YOUR_NAMESPACE.svc.cluster.local
 exit
 ```
 
-The pod uses `restartPolicy: Never`, no mounted service-account token, CPU/memory requests of `10m`/`16Mi`, limits of `250m`/`128Mi`, and a one-hour active deadline. No privileged or host-network settings are added. `kubectl run --rm` requests deletion when the attached session ends normally. Interrupted connections, tab closure, or application exit can leave the Pod object behind; the active deadline stops its workload but does not delete the object. If needed, explicitly inspect and delete only your created pod with `kubectl --context=CONTEXT -n NAMESPACE delete pod POD_NAME`. Nothing is deleted automatically by name on tab closure.
+BusyBox is intentionally small: it does not include `curl`, `tcpdump`, or Midnight Commander (`mc`). For a more complete network toolbox, create another utility pod and replace the **Image** field with an approved Netshoot image, such as `nicolaka/netshoot` pinned to your approved tag or digest. The upstream [Netshoot image definition](https://github.com/nicolaka/netshoot/blob/master/Dockerfile) includes `curl`, `tcpdump`, DNS tools, and `jq`; it does not install `mc`. Existing pods are not upgraded by changing a later form. Packet capture depends on the container's existing capabilities and admission policies and only sees that pod's network namespace; the utility action does not add privileges, capabilities, or host networking.
+
+The pod uses `restartPolicy: Never`, no mounted service-account token, CPU/memory requests of `10m`/`16Mi`, limits of `250m`/`128Mi`, and a one-hour active deadline. The UTILITY tab retains output and exit status until you explicitly close it. No privileged or host-network settings are added. `kubectl run --rm` requests deletion when the attached session ends normally. Interrupted connections, tab closure, or application exit can leave the Pod object behind; the active deadline stops its workload but does not delete the object. If needed, explicitly inspect and delete only your created pod with `kubectl --context=CONTEXT -n NAMESPACE delete pod POD_NAME`. Nothing is deleted automatically by name on tab closure.
 
 ### Explorer, workloads, storage, and permissions (TUI)
 
@@ -329,9 +435,9 @@ Do not commit corporate bastion mappings, credentials, or copied internal conver
 
 ## Operations and precautions
 
-- Every built-in mutation requires typing the exact identity: `name` for nodes, `namespace/name` for deployments and quotas. The confirmation shows the context. Commands typed in local/SSH shells are outside these safeguards.
+- Existing-resource Kubernetes mutations require typing the exact identity: `name` for nodes, `namespace/name` for namespaced resources. Utility-pod creation instead requires `RUN` and Ctrl+S in its creation form; repository actions also use their own `RUN` confirmation. Commands typed in local/SSH/container shells are outside these safeguards.
 - Commands always pin the context. An action from the "all namespaces" scope uses the selected resource's namespace.
-- Before a mutation, the resource is queried again and its UID is checked. This is a preventive check, **not an atomic transaction**: there is a race window between that query and the `kubectl` command.
+- Before changing an existing Kubernetes resource, it is queried again and its UID is checked. This is a preventive check, **not an atomic transaction**: there is a race window between that query and the `kubectl` command.
 - Drain runs `kubectl drain NODE --ignore-daemonsets --timeout=120s`. It does not use `--force`, `--delete-emptydir-data`, or `--disable-eviction`. It respects PodDisruptionBudgets and local storage safeguards.
 - A failed drain may already have evicted pods and left the node cordoned. Inspect its state before retrying; there is no automatic rollback.
 - A successful rollout restart means **request accepted**, not rollout complete. Check replica counts and status after refreshing.

@@ -156,7 +156,14 @@ pub fn warning_groups(events: &[ClusterEvent]) -> Vec<WarningGroup> {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ClusterInfo {
+    pub name: Availability<String>,
+    pub version: Availability<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Overview {
+    pub cluster: ClusterInfo,
     pub components: Availability<Vec<crate::components::Component>>,
     pub nodes: Availability<NodeSummary>,
     pub pods: Availability<PodSummary>,
@@ -168,6 +175,10 @@ pub struct Overview {
 impl Overview {
     pub fn loading() -> Self {
         Self {
+            cluster: ClusterInfo {
+                name: Availability::Loading,
+                version: Availability::Loading,
+            },
             components: Availability::Loading,
             nodes: Availability::Loading,
             pods: Availability::Loading,
@@ -183,6 +194,8 @@ impl Overview {
 
     pub fn progress(&self) -> (usize, usize) {
         let pending = [
+            self.cluster.name.is_loading(),
+            self.cluster.version.is_loading(),
             self.nodes.is_loading(),
             self.pods.is_loading(),
             self.deployments.is_loading(),
@@ -197,6 +210,8 @@ impl Overview {
     }
 
     pub fn finish_loading(&mut self, reason: &str) {
+        self.cluster.name.finish_loading(reason);
+        self.cluster.version.finish_loading(reason);
         self.components.finish_loading(reason);
         self.nodes.finish_loading(reason);
         self.pods.finish_loading(reason);
@@ -530,6 +545,14 @@ pub fn demo_overview(namespace: Option<&str>) -> Overview {
     let pods = json!({"items":demo_resources(Kind::Pods, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
     let deployments = json!({"items":demo_resources(Kind::Deployments, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
     Overview {
+        cluster: ClusterInfo {
+            name: Availability::Available {
+                data: "demo-cluster".into(),
+            },
+            version: Availability::Available {
+                data: "v1.34.1".into(),
+            },
+        },
         components: Availability::from_result(crate::components::scan(&pods)),
         nodes: Availability::from_result(node_summary(&nodes)),
         pods: Availability::from_result(pod_summary(&pods)),
@@ -630,6 +653,19 @@ mod tests {
         let encoded = serde_json::to_value(overview.live.total).unwrap();
         assert_eq!(encoded["status"], "unavailable");
         assert!(encoded.get("data").is_none());
+    }
+
+    #[test]
+    fn overview_metadata_stops_loading_on_cancellation_without_replacing_known_identity() {
+        let mut overview = Overview::loading();
+        assert_eq!(overview.progress(), (0, 8));
+        overview.cluster.name = Availability::Available {
+            data: "selected-cluster".into(),
+        };
+        overview.finish_loading("Read cancelled");
+        assert_eq!(overview.cluster.name.data().unwrap(), "selected-cluster");
+        assert_eq!(overview.cluster.version.reason(), Some("Read cancelled"));
+        assert_eq!(overview.progress(), (8, 8));
     }
 
     #[test]
