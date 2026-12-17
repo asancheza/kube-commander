@@ -23,7 +23,41 @@ For personal dashboards and daily operations bookmarks, see the [custom links se
 
 ## Quick start
 
-Requires stable Rust and `kubectl` on your `PATH`. Demo mode does not require Kubernetes, a kubeconfig, or `kubectl`.
+### Install a released binary
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh | sh
+```
+
+The installer detects macOS/Linux and ARM64/x86_64, downloads the matching
+[latest release](https://github.com/asancheza/kube-commander/releases/latest),
+and installs to `~/.local/bin` without sudo or Rust. **Currently, only macOS
+Apple Silicon (`Darwin-arm64`) has a published binary.** Other supported
+platforms need a matching release asset before installation can succeed.
+
+Add the directory to your shell's `PATH` if needed:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+kube-commander --demo
+```
+
+The installer does not modify shell configuration, install kubectl, or contact
+Kubernetes. `kubectl` is required on `PATH` for live clusters; demo mode needs
+neither Kubernetes nor a kubeconfig. Failed/empty downloads leave an existing
+binary unchanged. Downloads use HTTPS; releases do not currently provide
+installer-verified checksums.
+
+To select a release and destination:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh \
+  | KUBE_COMMANDER_VERSION=v0.1.0 KUBE_COMMANDER_INSTALL_DIR="$HOME/bin" sh
+```
+
+### Build from source
+
+Requires stable Rust. Demo mode does not require Kubernetes, a kubeconfig, or `kubectl`.
 
 ```bash
 cargo run -- --demo
@@ -42,6 +76,17 @@ cargo run -- --web --context staging -n payments --port 7878
 Without `--kubeconfig`, `kubectl` uses `KUBECONFIG` or `~/.kube/config`, including merged configurations and credential plugins. Without `--context`, both the TUI and web interface show an initial selector: **no cluster is queried until you choose one**. Passing `--context` makes that choice explicit and skips the selector. Changing context in the application does not modify your kubeconfig. The initial scope is all namespaces; use `-n` to restrict it. `--refresh-seconds 30` changes the automatic refresh interval, which defaults to 15 s.
 
 Authentication plugins must be able to run without interactive input: sign in with your provider before opening the application. The TUI shows the query or page currently loading. Overview queries multiple sources and displays them progressively: nodes and capacity first, then Warning events, then workloads. Events publish each page's latest-20 sample without waiting for the complete list; a later failure preserves that sample as partial. Pending panels animate; progress counts completed sources, including errors, rather than estimating a download percentage. Incomplete inventory counts are labeled `PARTIAL` and increase with each page; they do not represent cluster totals until loading finishes. This can take longer than listing nodes alone, especially with SSO. During a read, `1`-`9`, `Tab`, `c`, and `n` cancel the previous query and honor the requested navigation instead of ignoring the keys. If you press several, only the latest request is retained. Mutations are not interrupted. `Esc` cancels a read; an in-flight Prometheus HTTP request may take up to 8 s to finish. This shortcut does not cancel mutations.
+
+## Project website
+
+The static landing page lives in [`docs/index.html`](docs/index.html) and reuses
+the recorded demos in `docs/media/`. No build tools or external dependencies
+are required.
+
+A repository administrator can publish it from **Settings > Pages > Build and
+deployment > Deploy from a branch**, selecting **main** and **/docs**, then
+**Save**. Once enabled, the project site is available at
+<https://asancheza.github.io/kube-commander/>.
 
 ## Local configuration
 
