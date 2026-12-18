@@ -862,11 +862,22 @@ fn draw_pending(frame: &mut Frame, app: &App, area: Rect, title: impl Into<Line<
 fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     let Some(overview) = &app.overview else {
         frame.render_widget(
-            Paragraph::new(if app.busy {
-                "Loading overview…"
+            Paragraph::new(if app.target.context.is_empty() {
+                format!(
+                    "{}\n\n{}\n\nc choose context · r retry · F1 configuration help\n\nUse --kubeconfig /path/to/config to select a file.\nKUBECONFIG is optional when using ~/.kube/config.\nNo cluster is queried until you choose a context.",
+                    if app.busy { "Reading kubeconfig contexts…" } else { "No context selected." },
+                    if app.demo {
+                        "Offline demo · no kubeconfig required".into()
+                    } else {
+                        crate::config::kubeconfig_source(app.kubeconfig.as_deref())
+                    },
+                )
+            } else if app.busy {
+                "Loading overview…".into()
             } else {
-                "No overview. Press r to retry."
+                "No overview. Press r to retry.".into()
             })
+            .wrap(Wrap { trim: false })
             .block(block(" OVERVIEW ")),
             area,
         );
@@ -2132,8 +2143,25 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
         } => {
             let parts = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Length(if *contexts { 4 } else { 0 }),
+                    Constraint::Min(1),
+                ])
                 .split(area);
+            if *contexts {
+                frame.render_widget(
+                    Paragraph::new(if app.demo {
+                        "Offline demo · no kubeconfig required".into()
+                    } else {
+                        crate::config::kubeconfig_source(app.kubeconfig.as_deref())
+                    })
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().fg(MUTED))
+                    .block(block(" KUBECONFIG SOURCE · F1 details ")),
+                    parts[1],
+                );
+            }
             let items = items
                 .iter()
                 .filter(|s| s.to_lowercase().contains(&query.to_lowercase()))
@@ -2166,7 +2194,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
                     ))
                     .highlight_style(Style::default().fg(ACCENT).bg(BORDER))
                     .highlight_symbol(" › "),
-                parts[1],
+                parts[2],
                 &mut state,
             );
         }
@@ -2396,6 +2424,41 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn startup_and_context_picker_show_the_kubeconfig_source() {
+        let mut app = App::new(None, true, None);
+        app.start(None);
+        app.demo = false;
+        app.kubeconfig = Some("/selected/test-config".into());
+        for width in [65, 130] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("KUBECONFIG SOURCE"));
+            assert!(text.contains("/selected/test-config"));
+            assert!(text.contains("F1 details"));
+        }
+        app.modal = None;
+        let mut terminal = Terminal::new(TestBackend::new(130, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("/selected/test-config"));
+        assert!(text.contains("No context selected"));
+        assert!(text.contains("KUBECONFIG is optional"));
+    }
 
     #[test]
     fn configured_views_render_only_requested_columns_in_order_at_multiple_widths() {

@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Kube Commander documentation: install the Kubernetes TUI, inspect resources and network routes, explore metrics, use SSH and terminals, configure views, and learn every keyboard shortcut.">
+  <meta name="keywords" content="Kubernetes, kubectl, terminal UI, TUI, Rust, Kubernetes dashboard, kubeconfig, keyboard shortcuts, Network, Gateway API, HTTPProxy, Argo CD, ResourceQuota, Metrics Server, Prometheus, SSH, Karpenter">
+  <meta name="color-scheme" content="dark light">
+  <title>Kube Commander - Documentation &amp; keyboard reference</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2313382f'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='monospace' font-size='32' fill='%236ee7c0'%3E%26gt;_%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+  <script src="guide.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to documentation</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html" aria-label="Kube Commander home"><span class="brand-mark" aria-hidden="true">&gt;_</span><span>Kube Commander <small>DOCS</small></span></a>
+      <div class="top-links">
+        <a href="index.html">Home</a>
+        <a href="https://github.com/asancheza/kube-commander">GitHub</a>
+        <a href="https://github.com/asancheza/kube-commander/releases">Releases</a>
+        <button id="theme-toggle" type="button" aria-label="Switch color theme" hidden>
+          <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></svg>
+          <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10Z"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <label class="search-label" for="doc-search">Find a feature, command, or shortcut</label>
+      <div class="search-box"><input id="doc-search" type="search" placeholder="Search documentation..." autocomplete="off" aria-controls="content"><kbd aria-hidden="true">/</kbd></div>
+      <details open>
+        <summary>On this page</summary>
+        <nav class="toc" aria-label="Contents">
+          <div class="toc-group">Get started</div>
+          <a href="#start">Introduction</a>
+          <a href="#install">Installation</a>
+          <a href="#connect">Contexts &amp; kubeconfig</a>
+          <div class="toc-group">Explore your cluster</div>
+          <a href="#overview">Overview &amp; cluster info</a>
+          <a href="#resources">Resources &amp; inspection</a>
+          <a href="#explorer">Explorer &amp; custom resources</a>
+          <a href="#network">Network &amp; routing</a>
+          <a href="#metrics">Metrics &amp; history</a>
+          <a href="#argo">Argo &amp; quotas</a>
+          <div class="toc-group">Operate deliberately</div>
+          <a href="#actions">Actions &amp; safeguards</a>
+          <a href="#terminals">Terminals, SSH &amp; utility pods</a>
+          <a href="#repositories">Local repositories</a>
+          <div class="toc-group">Make it yours</div>
+          <a href="#workspace">Themes, split view &amp; columns</a>
+          <a href="#links">Personal &amp; cluster links</a>
+          <a href="#web">Local web interface</a>
+          <div class="toc-group">Reference</div>
+          <a href="#shortcuts">Keyboard shortcuts</a>
+          <a href="#configuration">Configuration &amp; CLI</a>
+          <a href="#troubleshooting">Troubleshooting &amp; limits</a>
+        </nav>
+      </details>
+      <div class="sidebar-note">Local-first. Your kubeconfig, your permissions.<br>No cluster agent. No telemetry.<br><br>GIFs use synthetic data. This guide describes the development tree; release binaries may lag behind.</div>
+    </aside>
+
+    <main id="content">
+      <div id="search-status" role="status" aria-live="polite"></div>
+      <div id="search-empty" class="search-empty" hidden><h2>No matching sections</h2><p>Try a resource name, key, or feature such as <code>HTTPProxy</code>, <code>F12</code>, or <code>kubeconfig</code>.</p><button id="clear-search" type="button">Clear search</button></div>
+
+      <section id="start" class="hero" data-doc data-keywords="introduction getting started features Kubernetes kubectl TUI dashboard Rust offline demo">
+        <p class="eyebrow">The keyboard-first Kubernetes commander</p>
+        <h1>Your clusters.<br>Your terminal. <span>Your flow.</span></h1>
+        <p class="lead">Explore Kubernetes without losing your place. A two-pane terminal UI inspired by Midnight Commander, plus a local web interface, powered by your existing <code>kubectl</code> credentials.</p>
+        <div class="hero-actions"><a class="button primary" href="#install">Install Kube Commander</a><a class="button" href="#preview">See it in action</a><a class="button" href="#shortcuts">Learn the keys</a></div>
+        <div class="tags"><span class="tag accent">Rust</span><span class="tag">TUI + local web</span><span class="tag">Offline demo</span><span class="tag">No cluster agent</span><span class="tag">MIT license</span></div>
+        <div class="cards">
+          <div class="card"><strong>Explore with context</strong><p>Health, workloads, custom resources, routing, metrics, and Argo in one navigable workspace.</p></div>
+          <div class="card"><strong>Inspect before acting</strong><p>Readable details, full JSON, ownership relationships, permission reports, and explicit partial-data states.</p></div>
+          <div class="card"><strong>Keep control</strong><p>Reviewed Kubernetes actions, scoped commands, independent split panes, and opt-in local terminal sessions.</p></div>
+        </div>
+      </section>
+
+      <section id="install" class="doc" data-doc data-keywords="install curl download binary release macOS Darwin arm64 Apple Silicon Linux x86_64 PATH source build Rust">
+        <div class="section-head"><span class="section-number">01 / GET STARTED</span><span class="tag">No sudo required</span></div>
+        <h2>One command to get started.</h2>
+        <p>The installer detects your OS and architecture and downloads the matching release to <code>~/.local/bin</code>. Rust is not needed for a released binary.</p>
+        <div class="codeblock"><div class="code-label"><span>Terminal / install latest release</span><button class="copy" data-copy="install-command" hidden>Copy</button></div><pre><code id="install-command">curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh | sh</code></pre></div>
+        <div class="note warning"><strong>Release availability:</strong> v0.1.0 currently provides a macOS Apple Silicon (<code>Darwin-arm64</code>) binary. Linux and Intel macOS need matching release assets or a source build. The installer will report a missing asset, not install another architecture.</div>
+        <div class="two-col">
+          <div><h3>Try it without a cluster</h3><div class="codeblock"><div class="code-label"><span>Offline demo</span><button class="copy" data-copy="demo-command" hidden>Copy</button></div><pre><code id="demo-command">export PATH="$HOME/.local/bin:$PATH"
+kube-commander --demo
+kube-commander --web --demo</code></pre></div><p class="small">Demo uses synthetic data, never calls kubectl, and rejects mutations. Web runs at <code>http://127.0.0.1:7878</code>.</p></div>
+          <div><h3>Build the current source</h3><div class="codeblock"><div class="code-label"><span>Requires stable Rust and Git</span><button class="copy" data-copy="build-command" hidden>Copy</button></div><pre><code id="build-command">git clone https://github.com/asancheza/kube-commander.git
+cd kube-commander
+cargo install --path .
+kube-commander --demo</code></pre></div><p class="small">A source build includes development changes that may not be in the latest binary release.</p></div>
+        </div>
+        <details class="explain"><summary>Pin a version or choose another directory</summary><div class="codeblock"><pre><code>curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh \
+  | KUBE_COMMANDER_VERSION=v0.1.0 KUBE_COMMANDER_INSTALL_DIR="$HOME/bin" sh</code></pre></div><p>The installer does not install kubectl, create a kubeconfig, edit your shell profile, or contact Kubernetes. Failed or empty downloads preserve an existing binary. Downloads use HTTPS; installer-verified checksums are not available yet. Review <a href="https://github.com/asancheza/kube-commander/blob/main/install.sh">install.sh</a> before running it.</p></details>
+      </section>
+
+      <section id="connect" class="doc" data-doc data-keywords="KUBECONFIG export import config credentials authentication login SSO context namespace merged configuration startup kubectl">
+        <div class="section-head"><span class="section-number">02 / CONNECT</span><span class="keys"><kbd>c</kbd> context <kbd>n</kbd> namespace</span></div>
+        <h2>Choose where you connect.</h2>
+        <p><strong>You do not need to export <code>KUBECONFIG</code></strong> if your configuration is already at <code>~/.kube/config</code>. Install <code>kubectl</code> and sign in with your cloud or credential provider before connecting.</p>
+        <div class="codeblock"><div class="code-label"><span>Choose a context, or pin it explicitly</span><button class="copy" data-copy="connect-command" hidden>Copy</button></div><pre><code id="connect-command">kube-commander
+kube-commander --context my-cluster -n payments
+kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
+        <p>Without <code>--context</code>, the app first lists local contexts: <strong>no cluster is queried until you choose one</strong>. Type to filter names. Switching context never changes kubeconfig's current-context. Initial scope is all namespaces; <kbd>n</kbd> chooses one, while <kbd>a</kbd> opens Pods across all namespaces.</p>
+        <div class="table-wrap"><table><thead><tr><th>Priority</th><th>Configuration source</th></tr></thead><tbody><tr><td>1. Explicit file</td><td><code>--kubeconfig PATH</code> overrides the environment.</td></tr><tr><td>2. Environment</td><td><code>KUBECONFIG</code> may list multiple files, merged by kubectl using your platform's path separator.</td></tr><tr><td>3. Default</td><td><code>~/.kube/config</code> when the environment is unset or empty.</td></tr></tbody></table></div>
+        <div class="note"><strong>Startup diagnostics:</strong> the new source panel, F1 file-status help, and actionable bootstrap errors are development changes, not yet included in the published v0.1.0 binary. They show paths and file metadata, never kubeconfig contents or credentials.</div>
+      </section>
+
+      <section id="overview" class="doc" data-doc data-keywords="features dashboard health cluster info Kubernetes version API server gitVersion kubelet detected components KEDA Karpenter Cilium Contour Grafana events capacity">
+        <span id="features"></span><div class="section-head"><span class="section-number">03 / UNDERSTAND</span><span class="keys"><kbd>1</kbd> Overview <kbd>i</kbd> evidence</span></div>
+        <h2>The cluster at a glance.</h2>
+        <p>Overview brings together node and workload health, CPU/RAM against allocatable capacity, Warning events, cluster identity, and component evidence. Sources publish progressively: one unavailable API does not erase the other panels.</p>
+        <div class="cards"><div class="card"><strong>Real version, not a guess</strong><p>Cluster name comes from the effective context. Kubernetes version is the API server's <code>gitVersion</code> from <code>/version</code>, not kubectl or a node's kubelet.</p></div><div class="card"><strong>Capacity with coverage</strong><p>Missing metrics stay unavailable, never zero. Incomplete inventories are marked PARTIAL, with loading and source errors visible.</p></div><div class="card"><strong>Evidence, not certification</strong><p>KEDA, Karpenter, Cilium, Contour, and other component hints reuse loaded pods. Press i for all names and supporting evidence.</p></div></div>
+        <p class="small">Warning groups use a sample of the latest 20 Warning events, not historical cluster totals. Arrows select a group; Enter opens details; F3 opens the snapshot. Node metrics remain cluster-wide; workload/event scope follows the namespace.</p>
+        <figure class="demo" id="preview"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label" id="demos">kube-commander --demo / overview &amp; resource navigation</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-navigation.png" data-light-srcset="media/tui-navigation-light.png"><img src="media/tui-navigation.gif" data-light-src="media/tui-navigation-light.gif" width="984" height="730" alt="Offline TUI recording showing Overview, node inspection, JSON, and prepared commands" decoding="async" loading="lazy"></picture><figcaption>Actual offline demo. Synthetic data only; prepared commands are not executed.</figcaption></figure>
+      </section>
+
+      <section id="resources" class="doc" data-doc data-keywords="nodes pods deployments namespaces inspector describe JSON logs snapshot clipboard relationships ownership UID EndpointSlice PVC PV ready restarts filter navigation">
+        <div class="section-head"><span class="section-number">04 / INSPECT</span><span class="keys"><kbd>2</kbd> Nodes <kbd>3</kbd> Pods <kbd>4</kbd> Deployments <kbd>5</kbd> Namespaces</span></div>
+        <h2>From list to explanation.</h2>
+        <p>Select a resource to read its identity, scheduling, capacity, containers, requests/limits, conditions, and labels. The inspector uses the object already loaded; moving the selection does not issue another query.</p>
+        <div class="table-wrap"><table><thead><tr><th>What you need</th><th>How to get there</th></tr></thead><tbody>
+          <tr><td>Find a resource</td><td><kbd>/</kbd> filters name, namespace, status, and summary; <kbd>Esc</kbd> clears.</td></tr>
+          <tr><td>Inspect raw data</td><td><kbd>v</kbd> toggles description/JSON. <kbd>Enter</kbd> or <kbd>F3</kbd> opens full JSON, with line numbers and indentation guides.</td></tr>
+          <tr><td>Follow relationships</td><td><kbd>o</kbd> loads ownership by UID, node assignment, storage references, Service endpoints, or NodePool associations on request.</td></tr>
+          <tr><td>Read logs</td><td><kbd>l</kbd> shows a timestamped snapshot, up to 300 lines per container. This is not a live stream.</td></tr>
+          <tr><td>Use the clipboard</td><td><kbd>y</kbd> copies a name; <kbd>Y</kbd> copies namespace/name. <kbd>:</kbd> prepares a context-pinned kubectl command; Enter copies, never executes.</td></tr>
+          <tr><td>Refresh or cancel</td><td><kbd>r</kbd> / <kbd>F5</kbd> forces a refresh. <kbd>Esc</kbd> cancels a read, not a mutation. Selection survives refresh by UID.</td></tr>
+        </tbody></table></div>
+        <p>Resources arrive page by page. Previously loaded rows remain visible during refresh; a later page error retains partial results with an explicit warning. Up to four complete inactive lists are cached in memory per view, not on disk.</p>
+        <details class="explain"><summary>Relationship coverage and boundaries</summary><p>Supported reports include Deployment → ReplicaSets → Pods, controller-owned Pods, Node → Pods, Service → EndpointSlices, PVC → PV, and Karpenter NodePool → NodeClaims/Nodes. Node-related lookups are cluster-wide. Queries are bounded and run only when requested. Missing permissions are unavailable, not zero matches; reports identify truncation after 500 display lines.</p></details>
+      </section>
+
+      <section id="explorer" class="doc" data-doc data-keywords="CRD CustomResourceDefinition Explorer Karpenter NodePool NodeClaim Jobs CronJobs Services PVC PV PersistentVolume StorageClass API discovery schema custom resource">
+        <div class="section-head"><span class="section-number">05 / DISCOVER</span><span class="keys"><kbd>9</kbd> Explorer <kbd>b</kbd> resource types</span></div>
+        <h2>Go beyond the built-ins.</h2>
+        <p>Browse Jobs, CronJobs, Services, PVCs, PVs, StorageClasses, CRD definitions, and served custom resources. Type a kind, plural, or API group in the selector. For example, search <code>nodepools</code> to browse Karpenter resources directly.</p>
+        <p>Types come from API discovery, so browsing custom objects does not require listing CRD definitions. Namespaced APIs respect namespace scope; cluster-scoped APIs do not. Core Secrets are deliberately excluded from the catalog.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">explorer / discover and inspect NodePools</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-explorer.png" data-light-srcset="media/tui-explorer-light.png"><img src="media/tui-explorer.gif" data-light-src="media/tui-explorer-light.gif" width="1284" height="822" alt="Offline recording searching Explorer for NodePools and opening a resource's full JSON" loading="lazy" decoding="async"></picture><figcaption>Served resource discovery and inspection with synthetic NodePools; no cluster access.</figcaption></figure>
+        <p class="small">Enter on a CRD browses instances using a served version; F3 opens its schema. Storage views show declared requests/capacity and binding, not free filesystem space. Jobs logs come from one kubectl-selected Pod, not all Job Pods. Generic custom-resource editing is not implemented.</p>
+      </section>
+
+      <section id="network" class="doc" data-doc data-keywords="network networking routing pathfinder gateway cluster gateway Contour HTTPProxy Ingress IngressRoute HTTPRoute Gateway ReferenceGrant EndpointSlice Service NetworkPolicy Cilium DNS Envoy Kapcom host hostname path TLS">
+        <div class="section-head"><span class="section-number">06 / FOLLOW THE ROUTE</span><span class="keys"><kbd>0</kbd> Network <kbd>b</kbd> type <kbd>o</kbd> trace <kbd>i</kbd> sources</span></div>
+        <h2>See the routing evidence.</h2>
+        <p>Inspect Ingress, Contour HTTPProxy/legacy IngressRoute, Gateway API Gateway/HTTPRoute/ReferenceGrant, Services, EndpointSlices, NetworkPolicy, and CiliumNetworkPolicy. Discovery decides which supported APIs exist; optional resources are not guessed.</p>
+        <p>Combine <kbd>n</kbd> namespace scope, <kbd>b</kbd> resource type, and <kbd>/</kbd> hostname/type/endpoint filtering. Services and routes load before component pods, and rows appear as each page arrives. Press <kbd>i</kbd> for source counts, scope, and individual failures.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">network / HTTPProxy filtering, backend relationships &amp; source report</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-network.png" data-light-srcset="media/tui-network-light.png"><img src="media/tui-network.gif" data-light-src="media/tui-network-light.gif" width="1284" height="822" alt="Offline Network recording filtering HTTPProxy routes, inspecting relationships, and displaying source evidence" loading="lazy" decoding="async"></picture><figcaption>Actual read-only demo of routing configuration, not a live datapath test.</figcaption></figure>
+        <div class="note"><strong>Trace without running probes.</strong> Select a route and press <kbd>o</kbd> to inspect host/path/class/TLS references, then follow supported same-namespace Service backends through EndpointSlices to explicit Pod targetRefs and recorded UIDs. Contour delegation is followed with cycle detection.</div>
+        <details class="explain"><summary>What the routing view does not prove</summary><p>Cross-namespace references are displayed but not followed. Gateway attachment and ReferenceGrant authorization are not inferred. Traces stop after 32 route objects or 500 display lines. DNS/Envoy/Contour/Kapcom/Cilium pod evidence is limited to loaded namespace scope; shared infrastructure elsewhere needs explicit broader scope. There are no DNS queries, HTTP probes, secret reads, Envoy-admin requests, automatic exec, or diagnostic pods. Configuration evidence does not establish effective traffic health.</p></details>
+      </section>
+
+      <section id="metrics" class="doc" data-doc data-keywords="Metrics Server metrics.k8s.io CPU RAM memory cores MiB GiB namespace pods nodes sample window Prometheus Grafana node-exporter query_range PromQL history charts token">
+        <div class="section-head"><span class="section-number">07 / MEASURE</span><span class="keys"><kbd>6</kbd> Metrics <kbd>t</kbd> group <kbd>s</kbd> sort <kbd>h</kbd> window</span></div>
+        <h2>Live usage. Honest history.</h2>
+        <p>Metrics Server provides CPU and working-set memory by node, namespace, or pod, with sample timestamps and windows. Nothing is installed in your cluster. Missing APIs, RBAC failures, and incomplete coverage remain visible instead of becoming zero usage.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">metrics / grouping, CPU-memory sorting &amp; historical charts</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-metrics.png" data-light-srcset="media/tui-metrics-light.png"><img src="media/tui-metrics.gif" data-light-src="media/tui-metrics-light.gif" width="984" height="730" alt="Offline Metrics recording grouping resources and switching history charts and time windows" loading="lazy" decoding="async"></picture><figcaption>Synthetic live and historical samples. Gaps and unavailable series are not fabricated.</figcaption></figure>
+        <h3>Add Prometheus history</h3>
+        <div class="codeblock"><div class="code-label"><span>A reachable endpoint you configure yourself</span><button class="copy" data-copy="prometheus-command" hidden>Copy</button></div><pre><code id="prometheus-command">kube-commander --context staging \
+  --prometheus-url http://127.0.0.1:9090 \
+  --prometheus-context staging \
+  --prometheus-cluster staging \
+  --grafana-url https://grafana.example.org/d/cluster/overview</code></pre></div>
+        <p>History uses node-exporter metrics for CPU, memory, interface traffic, and root disk usage over 1 h, 6 h, or 24 h. <kbd>[</kbd> / <kbd>]</kbd> changes chart; Enter shows PromQL. History is cluster-wide, not namespace-specific. Grafana is an optional dashboard link, not an embedded metrics source.</p>
+        <div class="note warning"><strong>Pin the endpoint's identity.</strong> <code>--prometheus-context</code> is required. Shared endpoints also need the correct exact <code>cluster</code> label filter; adapt queries if your label differs. Set bearer credentials only through <code>KUBE_COMMANDER_PROMETHEUS_TOKEN</code>, never in a URL. Token use requires HTTPS except localhost; custom CAs use <code>--prometheus-ca</code>. Access and port-forwards are not created automatically.</div>
+        <p class="small">Namespace totals include only pods reported by Metrics Server. Node totals require every inventory node to report metrics. Prometheus runs in the Rust backend; its token is not sent to the browser or Grafana.</p>
+      </section>
+
+      <section id="argo" class="doc" data-doc data-keywords="Argo ArgoCD Application ApplicationSet Workflow argoproj Synced OutOfSync Healthy Degraded phase ResourceQuota quotas spec.hard limits usage review edit">
+        <div class="section-head"><span class="section-number">08 / DELIVERY &amp; LIMITS</span><span class="keys"><kbd>8</kbd> Argo <kbd>7</kbd> Quotas</span></div>
+        <h2>Delivery status. Namespace boundaries.</h2>
+        <p>Argo discovers supported <code>argoproj.io/v1alpha1</code> APIs in the selected context: Application sync/health, ApplicationSet controller conditions, and Workflow phases/details. It does not assume an Argo namespace or a separate management cluster.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">argo &amp; quotas / status filtering and full object inspection</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-argo.png" data-light-srcset="media/tui-argo-light.png"><img src="media/tui-argo.gif" data-light-src="media/tui-argo-light.gif" width="1284" height="822" alt="Offline recording filtering OutOfSync Argo resources, opening JSON, and viewing namespace quotas" loading="lazy" decoding="async"></picture><figcaption>Read-only synthetic Argo inspection followed by the ResourceQuotas view; no sync or quota update is applied.</figcaption></figure>
+        <div class="two-col"><div><h3>Argo stays read-only</h3><p>Filter by type, sync/health, or workflow phase. <kbd>i</kbd> shows API discovery, counts, and errors; not-served, empty-in-scope, and forbidden are distinct states. There is no Argo sync, retry, submit, delete, or Argo-server login.</p></div><div><h3>Quotas have a review step</h3><p>Select a quota and press <kbd>e</kbd>. Edit values with Enter, keys with <kbd>k</kbd>, add with <kbd>a</kbd>, remove with Delete, and review with Ctrl+S. Type the exact namespace/name to apply. Only <code>spec.hard</code> is changed; concurrent spec changes are rejected.</p></div></div>
+        <p class="small">Quota updates use a server dry-run and UID/resourceVersion JSON Patch tests. Lower limits can block new admissions without evicting current pods. GitOps may revert manual changes; prefer changing the source in Git.</p>
+      </section>
+
+      <section id="actions" class="doc" data-doc data-keywords="actions safeguards mutation confirmation dry run UID resourceVersion cordon uncordon drain rollout restart scale replicas delete Pod Job Namespace CronJob suspend resume trigger Job RUN RBAC permissions">
+        <div class="section-head"><span class="section-number">09 / ACT DELIBERATELY</span><span class="keys"><kbd>Space</kbd> / <kbd>F2</kbd> actions <kbd>F4</kbd> permissions</span></div>
+        <h2>Review the target. Then act.</h2>
+        <p>Existing-resource Kubernetes mutations require the exact resource identity: node name or namespace/name. Context is always pinned, and actions from all-namespace scope use the object's actual namespace.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">actions / node and deployment menus, plus pod log snapshots</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-actions.png" data-light-srcset="media/tui-actions-light.png"><img src="media/tui-actions.gif" data-light-src="media/tui-actions-light.gif" width="1284" height="822" alt="Offline recording of resource action menus and a synthetic pod log snapshot" loading="lazy" decoding="async"></picture><figcaption>Menu discovery only. Demo mode rejects mutations; no shell, drain, deletion, or restart runs.</figcaption></figure>
+        <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Available operations</th><th>Important boundary</th></tr></thead><tbody>
+          <tr><td>Nodes</td><td><kbd>x</kbd> cordon, <kbd>u</kbd> uncordon, <kbd>d</kbd> drain</td><td>Drain respects PDBs; no force or delete-emptydir-data. A failed drain may already have evicted pods.</td></tr>
+          <tr><td>Deployments</td><td><kbd>Shift+R</kbd> rollout restart; Space → scale replicas (TUI)</td><td>Accepted does not mean rollout complete. HPA, KEDA, operators, or GitOps can override scaling.</td></tr>
+          <tr><td>Pods, Jobs, Namespaces</td><td>Space → delete (TUI)</td><td>Identity check, server dry-run, UID/resourceVersion-preconditioned DELETE. No force or bulk delete.</td></tr>
+          <tr><td>CronJobs</td><td>Space → suspend/resume, or create a Job (TUI)</td><td>Suspension does not stop running Jobs; resume/manual creation may duplicate work.</td></tr>
+          <tr><td>ResourceQuotas</td><td>Limit editing in TUI and web</td><td>Review, server dry-run, and concurrency guards; only spec.hard is edited.</td></tr>
+        </tbody></table></div>
+        <div class="note warning"><strong>Deletion has consequences.</strong> Namespace deletion includes its contents, including Secrets and PVCs, and may remove backing storage. Pod deletion bypasses PDBs and a controller may recreate it. Acceptance does not mean finalization has finished. There is no automatic rollback.</div>
+        <p><kbd>F4</kbd> reports effective permissions with <code>kubectl auth can-i --list</code> in the relevant namespace. External authorizers may make the report incomplete; every operation is still authorized by the server.</p>
+      </section>
+
+      <section id="terminals" class="doc" data-doc data-keywords="terminal console shell tabs SSH Teleport tsh bastion ProxyJump exec container port-forward BusyBox utility pod Netshoot curl wget nslookup RUN F7 F8 F9 Ctrl+]">
+        <div class="section-head"><span class="section-number">10 / KEEP YOUR TOOLS CLOSE</span><span class="tag">TUI only / disabled in demo</span></div>
+        <h2>Local shell. Node shell. Container shell.</h2>
+        <p>Keep up to eight local, SSH, exec, port-forward, or utility sessions in the lower console. <kbd>F7</kbd> switches focus, <kbd>F8</kbd> adds a local shell, and <kbd>F9</kbd> lists sessions. Terminal tabs keep their initial target when you browse another context.</p>
+        <div class="table-wrap"><table><thead><tr><th>Session</th><th>How it works</th></tr></thead><tbody>
+          <tr><td>Local shell</td><td>F7 opens <code>$SHELL -i</code> with a private temporary kubeconfig overlay for the selected context/namespace. Originals are unchanged. Existing startup scripts and explicit flags may override it.</td></tr>
+          <tr><td>Node SSH</td><td><kbd>s</kbd> in Nodes opens selected-node/manual-IP destination choice; Ctrl+S connects. <kbd>Shift+S</kbd> runs one remote command. Routes use installed ssh or tsh.</td></tr>
+          <tr><td>Container exec</td><td><kbd>e</kbd> in Pods chooses container and <code>/bin/sh</code> or <code>/bin/bash</code>. Ctrl+S starts; the shell must exist in the image.</td></tr>
+          <tr><td>TCP port-forward</td><td><kbd>p</kbd> configures a Pod or Service, namespace, and ports. Binds only <code>127.0.0.1</code>; LISTENING means kubectl opened a listener, not that the app is healthy.</td></tr>
+          <tr><td>Utility pod</td><td>Space → Create utility pod. Review namespace, name, image; type <code>RUN</code> and Ctrl+S. Default <code>busybox:1.37</code> has wget/nslookup, not curl. Use an approved toolbox image when needed.</td></tr>
+        </tbody></table></div>
+        <details class="explain"><summary>SSH route example and trust model</summary><div class="codeblock"><div class="code-label">~/.config/kube-commander/ssh.json</div><pre><code>{
+  "contexts": {
+    "stage-*": {
+      "transport": "ssh",
+      "user": "node-user",
+      "bastion": "jump.example.org",
+      "bastion_user": "jump-user"
+    }
+  }
+}</code></pre></div><p>Exact context routes override wildcard patterns. Multiple matching patterns are an error. For Teleport use <code>"transport": "teleport"</code> and sign in with tsh first. Agent forwarding is off unless explicitly enabled; prefer ProxyJump without forwarding where possible.</p><p>Selected-node SSH rechecks UID and fresh InternalIP; manual IP does not validate Kubernetes identity. Host-key verification remains essential. SSH uses your installed client's identities and configuration; it does not install keys, edit known_hosts, infer bastions, or create network access.</p></details>
+        <details class="explain"><summary>Session lifecycle and utility-pod cleanup</summary><p>Ctrl+PgUp/PgDn switches tabs. Ctrl+C interrupts the terminal process; <kbd>Ctrl+]</kbd> closes the current tab. F9 → Delete stops/closes a session. Quitting reaps managed local processes, but is not a guarantee that remote or deliberately detached jobs have stopped.</p><p>Utility pods have no mounted service-account token, no added privileges/host networking, bounded CPU/memory, and a one-hour active deadline. Normal attached completion requests removal, but interrupted connections or app exit can leave the Pod object behind. The deadline stops the workload; it does not delete the object. Explicitly inspect and delete only your created pod when necessary.</p></details>
+        <div class="note warning"><strong>These are real shells with your permissions.</strong> Local, SSH, and exec commands can change resources and bypass application mutation confirmations. Automatic refresh pauses while terminal input has focus. No embedded shell, SSH/exec session, port-forward, or utility pod was started for these recordings.</div>
+      </section>
+
+      <section id="repositories" class="doc" data-doc data-keywords="Git repositories repo manager local browser files editor EDITOR Vim diffs stage commit branch push pull request gh RUN">
+        <div class="section-head"><span class="section-number">11 / LOCAL WORKSPACE</span><span class="keys"><kbd>f</kbd> outside Metrics</span></div>
+        <h2>Keep source beside operations.</h2>
+        <p>Browse local Git repositories, file previews, staged/unstaged diffs, and Git status without leaving the TUI. Discovery checks the selected folder and its immediate children, not your whole filesystem.</p>
+        <div class="codeblock"><div class="code-label"><span>Start without Kubernetes context selection</span><button class="copy" data-copy="repos-command" hidden>Copy</button></div><pre><code id="repos-command">kube-commander --repos --repos-dir /path/to/repos</code></pre></div>
+        <p>Enter opens a repository, directory, or file; Backspace goes up. <kbd>e</kbd> opens a regular UTF-8 text file in <code>$EDITOR</code>, defaulting to Vim. <kbd>d</kbd> shows diffs and <kbd>i</kbd> shows status. Symlinks and <code>.git</code> paths are blocked in the file editor.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">repositories / file preview, staged diff &amp; action menu</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-repositories.png" data-light-srcset="media/tui-repositories-light.png"><img src="media/tui-repositories.gif" data-light-src="media/tui-repositories-light.gif" width="1284" height="822" alt="Recording browsing a temporary sample Git repository, previewing README, inspecting a staged diff, and opening repository actions" loading="lazy" decoding="async"></picture><figcaption>A real, temporary local Git fixture, not --demo mode. No cluster connection, push, commit, or PR creation.</figcaption></figure>
+        <p>Space/F2 offers explicit file creation, one-file staging, branch creation/switching, committing existing staged changes, pushing to an existing remote, and PR creation. Forms require <code>RUN</code> and Ctrl+S. Commit does not stage implicitly; push is not forced; PR creation does not push or merge. Existing Git hooks, identity, and gh authentication apply.</p>
+        <p class="small">TUI-only and disabled in demo. The Metrics view reserves <kbd>f</kbd> for its Grafana link.</p>
+      </section>
+
+      <section id="workspace" class="doc" data-doc data-keywords="light dark mode themes Dracula Gruvbox Tokyo Night Catppuccin Mocha Latte Rose Pine Nord split pane F11 F12 views.yaml configurable columns JSON Pointer command log Ctrl+L">
+        <div class="section-head"><span class="section-number">12 / MAKE IT YOURS</span><span class="keys"><kbd>Shift+T</kbd> themes <kbd>F12</kbd> split <kbd>Ctrl+L</kbd> command log</span></div>
+        <h2>A workspace that fits your workflow.</h2>
+        <p>Choose Dark, Light, Dracula, Gruvbox, Tokyo Night, Catppuccin Mocha, Catppuccin Latte, Rose Pine, or Nord. Arrows preview, Enter keeps, Esc restores. Start with <code>--theme light</code> to choose a startup palette; interactive choices last for the session.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">workspace / theme selector &amp; independent split panes</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-workspace.png" data-light-srcset="media/tui-workspace-light.png"><img src="media/tui-workspace.gif" data-light-src="media/tui-workspace-light.gif" width="1284" height="822" alt="Offline recording of the TUI theme selector and independent split panes" loading="lazy" decoding="async"></picture><figcaption>TUI palettes and independent panes. The website's Light/Dark button switches the page and TUI recordings together and remembers your browser preference.</figcaption></figure>
+        <p><kbd>F12</kbd> splits into independent left/right views; <kbd>F11</kbd> changes the active pane. Each owns its context, namespace, filters, selection, terminal tabs, and loading. Split needs at least 130 × 19 terminal cells. Unsplit retains the right pane but pauses its automatic refresh.</p>
+        <h3>Pick the columns you need</h3>
+        <p>Create <code>~/.config/kube-commander/views.yaml</code> (or the XDG equivalent), or pass <code>--views-config PATH</code>. Exact API keys override short resource names; an unconfigured view keeps its normal columns.</p>
+        <div class="codeblock"><div class="code-label"><span>views.yaml / JSON Pointer custom fields</span><button class="copy" data-copy="views-config" hidden>Copy</button></div><pre><code id="views-config">views:
+  v1/pods:
+    columns: [NAME, NAMESPACE, STATUS, READY, RESTARTS, NODE, AGE]
+  nodes:
+    columns: [NAME, STATUS, VERSION, INTERNAL_IP]
+  karpenter.sh/v1/nodepools:
+    columns:
+      - NAME
+      - {name: CPU LIMIT, path: /spec/limits/cpu}
+  metrics/pods:
+    columns: [NAME, NAMESPACE, CPU, MEMORY]</code></pre></div>
+        <details class="explain"><summary>Column reference and validation</summary><p>Resource columns: <code>NAME NAMESPACE IDENTITY STATUS SUMMARY TYPE API_VERSION AGE CREATED READY RESTARTS NODE INTERNAL_IP VERSION</code>. Metrics columns: <code>NAME NAMESPACE IDENTITY CPU MEMORY SAMPLE WINDOW</code>. Metrics keys are metrics/nodes, metrics/namespaces, and metrics/pods. Mixed Argo/Network tables use their short keys; Explorer accepts exact API keys or the explorer fallback.</p><p>Custom paths are JSON Pointers, not JSONPath: escape slash as <code>~1</code> and tilde as <code>~0</code>. Missing/null values show <code>-</code>; arrays/objects show placeholders. Configuration is read once at startup, affects presentation only, and is shared by split panes. Limits: 64 KiB, 1–16 unique columns per entry. Unknown fields, invalid paths, and duplicates are errors. K9s sorting/plugins and shell expressions are not imported.</p></details>
+        <p><kbd>Ctrl+L</kbd> toggles an in-memory log of the latest 100 app command attempts. It includes duration and RUN/OK/ERROR/CANCEL/TIMEOUT/STOPPED status. Known sensitive values are redacted, but arbitrary names/paths may remain. It is not a persistent audit log, and terminal input, command output, and Prometheus requests are not logged.</p>
+      </section>
+
+      <section id="links" class="doc" data-doc data-keywords="links bookmarks Personal Global Cluster dashboards Jira Wiki ServiceNow ArgoCD Grafana Shift+L links.json wildcard HTTPProxy browser">
+        <div class="section-head"><span class="section-number">13 / YOUR SHORTCUTS</span><span class="keys"><kbd>Shift+L</kbd> links</span></div>
+        <h2>Your runbooks, one shortcut away.</h2>
+        <p>Keep Personal, Global, and Cluster bookmarks in one searchable menu. Tab/Shift+Tab changes category, typing filters names/URLs, and Enter explicitly requests opening the selected link in your default browser.</p>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">links / personal notes, team runbooks &amp; cluster dashboards</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-links.png" data-light-srcset="media/tui-links-light.png"><img src="media/tui-links.gif" data-light-src="media/tui-links-light.gif" width="1284" height="822" alt="Offline recording browsing Personal, Global, and Cluster bookmark tabs and filtering Grafana" loading="lazy" decoding="async"></picture><figcaption>Placeholder example.org URLs. Browser launching is disabled in this offline demo.</figcaption></figure>
+        <div class="codeblock"><div class="code-label"><span>~/.config/kube-commander/links.json</span><button class="copy" data-copy="links-config" hidden>Copy</button></div><pre><code id="links-config">{
+  "personal": [
+    { "name": "My notes", "url": "https://notes.example.org/" }
+  ],
+  "global": [
+    { "name": "Team runbooks", "url": "https://wiki.example.org/" }
+  ],
+  "contexts": {
+    "production-eu": [
+      { "name": "Grafana", "url": "https://grafana.example.org/d/production-eu" }
+    ],
+    "dev-*": [
+      { "name": "Development", "url": "https://dashboards.example.org/dev" }
+    ]
+  }
+}</code></pre></div>
+        <p>Global is a category in your local file, not synchronization or team-wide sharing. Personal/Global remain available without a context. Exact context keys replace wildcard lists; more than one matching pattern is an error. Restart after editing, or choose another file with <code>--links-config PATH</code>.</p>
+        <details class="explain"><summary>Discovered links, validation, and browser behavior</summary><p>Network adds links from loaded Contour HTTPProxy virtual hosts, with namespace/resource provenance. TLS selects https; otherwise http. Paths are not guessed, wildcard/invalid hosts are skipped, and delegated proxies without a virtual host produce no link. Text/type filters do not hide links. Close/reopen after more pages arrive; partial snapshots are labeled. Ingress/Gateway/HTTPRoute are not automatically converted to links.</p><p>Only absolute HTTP/HTTPS URLs without embedded username/password are accepted. Never store tokens or signed access URLs. A previously loaded Metrics Grafana link is also included. Configured Cluster URLs override identical discovered URLs; Personal/Global are separate. Browser launch uses the machine running the TUI and its existing login session. It does not create VPN access, tunnels, DNS resolution, or authentication.</p></details>
+      </section>
+
+      <section id="web" class="doc" data-doc data-keywords="web browser localhost 127.0.0.1 port 7878 token CSP CORS dashboard local API read resources quotas Argo metrics">
+        <div class="section-head"><span class="section-number">14 / ANOTHER WAY TO EXPLORE</span><span class="tag">Local web UI</span></div>
+        <h2>Prefer a browser? Keep it local.</h2>
+        <p>The same Rust/kubectl backend also serves a local web interface for Overview, core resources, Argo, quota editing, metrics, and historical charts. Its shortcuts are documented in its own Keyboard shortcuts panel.</p>
+        <div class="codeblock"><div class="code-label"><span>Local browser interface</span><button class="copy" data-copy="web-command" hidden>Copy</button></div><pre><code id="web-command">kube-commander --web --context staging -n payments --port 7878
+# Open http://127.0.0.1:7878 on this machine</code></pre></div>
+        <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">web demo / overview, inspection, Argo &amp; metrics</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/web-demo.png" data-light-srcset="media/web-demo-light.png"><img src="media/web-demo.gif" data-light-src="media/web-demo-light.gif" width="1200" height="833" alt="Actual offline web recording showing dashboard, node and pod details, Argo filtering, and metrics charts" loading="lazy" decoding="async"></picture><figcaption>Actual local web demo using synthetic data, not a hosted live cluster dashboard.</figcaption></figure>
+        <p>The local web application's Light/Dark button follows your system initially and saves an explicit browser choice. This is separate from the documentation's theme and the TUI's nine palettes. <strong>Web light mode is a development change, not included in the published v0.1.0 binary.</strong> Build the current source until a new binary is released.</p>
+        <h3 id="interface-comparison">What is available in each interface?</h3>
+        <p>Both interfaces provide context/namespace selection, core resource inspection, pod log snapshots, Overview, Metrics Server data, optional Prometheus history/Grafana links, Argo inspection, and guarded quota editing. Sharing the backend does not mean every TUI feature has a web control.</p>
+        <div class="table-wrap"><table><thead><tr><th>Capability</th><th>TUI</th><th>Local web interface</th></tr></thead><tbody>
+          <tr><td>Themes and layout</td><td>Nine palettes and independent split panes</td><td>Light/Dark with a saved browser preference; one workspace per page</td></tr>
+          <tr><td>Resource inspection</td><td>Readable descriptions, full JSON, and on-demand relationship reports</td><td>Summary and JSON inspection; no relationship viewer</td></tr>
+          <tr><td>Extended inventory</td><td>Explorer for served resources/CRDs and Network routing evidence</td><td>Core resource views, Argo, and ResourceQuotas; no Explorer or Network view</td></tr>
+          <tr><td>Workspace customization</td><td>views.yaml columns, bookmarks, and Ctrl+L command-attempt log</td><td>Not available</td></tr>
+          <tr><td>Terminals and connectivity</td><td>Local shell, SSH, container exec, port-forward, and utility-pod sessions</td><td>Not available</td></tr>
+          <tr><td>Local Git repositories</td><td>File previews, diffs, external editor, and confirmed Git/PR actions</td><td>Not available</td></tr>
+          <tr><td>Resource changes</td><td>Node operations, rollout restart, quota editing, plus guarded scale/delete/CronJob actions</td><td>Node cordon/uncordon/drain, deployment rollout restart, and quota editing</td></tr>
+        </tbody></table></div>
+        <p class="small">The documentation website's Light/Dark selector changes the page and its recordings, not an installed application's theme. The TUI's <code>--theme</code> flag does not apply to <code>--web</code>; use the local web application's own theme button.</p>
+        <div class="note warning"><strong>Not a multiuser dashboard.</strong> The server binds only 127.0.0.1. Anyone or any process that can access that local port can operate using your credentials. Do not expose it through a proxy, tunnel, or port-forward, or run it on a shared machine. Host/Origin checks and per-startup API tokens are not multiuser authentication.</div>
+        <p class="small">No CDNs or telemetry. Static web assets are embedded in the binary. Explorer/Network TUI views, SSH, terminals, repository management, bookmarks, split panes, palettes, and configurable table views are not exposed by the web API. One command runs at a time; closing the page does not necessarily cancel a mutation.</p>
+      </section>
+
+      <section id="shortcuts" class="doc" data-doc data-keywords="keyboard keywords shortcuts hotkeys keybindings cheat sheet F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Ctrl Shift Tab j k g G">
+        <div class="section-head"><span class="section-number">15 / KEYBOARD REFERENCE</span><span class="keys"><kbd>?</kbd> / <kbd>F1</kbd> in-app help</span></div>
+        <h2>Less reaching. More doing.</h2>
+        <p>Keys below apply with resource focus unless stated otherwise. Terminal/form/filter input owns its keystrokes; use F7 to return from a terminal. In this documentation, <kbd>/</kbd> focuses search and <kbd>Esc</kbd> clears it.</p>
+        <div class="table-wrap"><table><thead><tr><th>Keys</th><th>Action</th></tr></thead><tbody>
+          <tr><td><kbd>1</kbd> / <kbd>6</kbd></td><td>Overview / Metrics</td></tr>
+          <tr><td><kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd> / <kbd>5</kbd></td><td>Nodes / Pods / Deployments / Namespaces</td></tr>
+          <tr><td><kbd>7</kbd> / <kbd>8</kbd> / <kbd>9</kbd> / <kbd>0</kbd></td><td>Quotas / Argo / Explorer / Network</td></tr>
+          <tr><td><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></td><td>Next / previous view</td></tr>
+          <tr><td><kbd>j</kbd> / <kbd>k</kbd>, arrows</td><td>Select a row; <kbd>g</kbd> / <kbd>G</kbd> jumps first / last</td></tr>
+          <tr><td><kbd>/</kbd> / <kbd>Esc</kbd></td><td>Filter / clear; typing filters context and resource-type pickers immediately</td></tr>
+          <tr><td><kbd>c</kbd> / <kbd>n</kbd> / <kbd>a</kbd></td><td>Context / namespace / all namespaces in Pods</td></tr>
+          <tr><td><kbd>r</kbd> / <kbd>F5</kbd></td><td>Force refresh</td></tr>
+          <tr><td><kbd>Enter</kbd> / <kbd>F3</kbd></td><td>Full JSON; Namespaces Enter selects scope; CRD Enter browses instances</td></tr>
+          <tr><td><kbd>v</kbd> / <kbd>o</kbd></td><td>Description ↔ JSON / load relationships</td></tr>
+          <tr><td><kbd>→</kbd> / <kbd>←</kbd> / <kbd>F6</kbd></td><td>Focus inspector / list / toggle focus</td></tr>
+          <tr><td><kbd>PgUp</kbd> / <kbd>PgDn</kbd></td><td>Scroll inspector or text viewer; inspector arrows scroll without changing resource</td></tr>
+          <tr><td><kbd>Space</kbd> / <kbd>F2</kbd></td><td>Action menu; utility-pod and repository forms require RUN then Ctrl+S</td></tr>
+          <tr><td><kbd>F4</kbd></td><td>Effective namespace permission report</td></tr>
+          <tr><td><kbd>y</kbd> / <kbd>Y</kbd> / <kbd>:</kbd></td><td>Copy name / namespace/name / prepare a scoped kubectl command</td></tr>
+          <tr><td><kbd>x</kbd> / <kbd>u</kbd> / <kbd>d</kbd> in Nodes</td><td>Cordon / uncordon / drain</td></tr>
+          <tr><td><kbd>s</kbd> / <kbd>Shift+S</kbd> in Nodes</td><td>Interactive SSH destination / one remote SSH command</td></tr>
+          <tr><td><kbd>e</kbd> in Pods / <kbd>p</kbd></td><td>Container shell / Pod or Service port-forward</td></tr>
+          <tr><td><kbd>l</kbd> / <kbd>Shift+R</kbd></td><td>Pod logs (also Jobs in Explorer) / Deployment rollout restart</td></tr>
+          <tr><td><kbd>e</kbd> in Quotas</td><td>Edit limits: Enter value, k key, a add, Delete remove, Ctrl+S review</td></tr>
+          <tr><td><kbd>b</kbd> in Explorer / Network</td><td>Discover API types / choose loaded Network resource type</td></tr>
+          <tr><td><kbd>i</kbd> in Overview / Argo / Network</td><td>Component evidence / source and error reports</td></tr>
+          <tr><td><kbd>t</kbd> / <kbd>s</kbd> in Metrics</td><td>Group by node/namespace/pod / sort by CPU or memory</td></tr>
+          <tr><td><kbd>h</kbd> / <kbd>[</kbd> / <kbd>]</kbd> in Metrics</td><td>History window / previous chart / next chart</td></tr>
+          <tr><td><kbd>f</kbd></td><td>Repository manager; in Metrics, configured Grafana link</td></tr>
+          <tr><td><kbd>e</kbd> / <kbd>d</kbd> / <kbd>i</kbd> in Repositories</td><td>External editor / diffs / Git status; Backspace goes up</td></tr>
+          <tr><td><kbd>Shift+L</kbd> / <kbd>Shift+T</kbd></td><td>Links / theme selector</td></tr>
+          <tr><td><kbd>Ctrl+L</kbd></td><td>Show/hide command history; retains normal shell behavior with terminal focus</td></tr>
+          <tr><td><kbd>F12</kbd> / <kbd>F11</kbd></td><td>Split/unsplit / switch active pane (also reserved during terminal input)</td></tr>
+          <tr><td><kbd>F7</kbd> / <kbd>F8</kbd> / <kbd>F9</kbd></td><td>Console/focus / new local tab / sessions list</td></tr>
+          <tr><td><kbd>Ctrl+PgUp</kbd> / <kbd>Ctrl+PgDn</kbd></td><td>Previous / next terminal tab with terminal focus</td></tr>
+          <tr><td><kbd>Ctrl+]</kbd> / <kbd>Ctrl+C</kbd> in terminal</td><td>Stop/close current tab / interrupt its process; Esc goes to the terminal program</td></tr>
+          <tr><td><kbd>!</kbd> / <kbd>?</kbd> / <kbd>F1</kbd></td><td>Latest error or warnings / help</td></tr>
+          <tr><td><kbd>q</kbd> / <kbd>F10</kbd> / <kbd>Ctrl+C</kbd></td><td>Quit outside terminal input; blocked while a mutation is being applied</td></tr>
+        </tbody></table></div>
+        <p class="small">Minimum terminal: 65 × 18; recommended: 100 × 40 or larger. On macOS, Fn+Up/Down usually maps to PgUp/PgDn; function keys may need Fn. In session lists Enter focuses and Delete closes; in destination/shell forms Ctrl+S connects, and Esc cancels.</p>
+      </section>
+
+      <section id="configuration" class="doc" data-doc data-keywords="configuration CLI flags help version local files XDG_CONFIG_HOME links.json views.yaml ssh.json EDITOR theme refresh-seconds repos-dir links-config ssh-config views-config prometheus-ca namespace all-namespaces">
+        <div class="section-head"><span class="section-number">16 / CONFIGURATION REFERENCE</span></div>
+        <h2>Private settings stay private.</h2>
+        <p>Optional settings live at <code>$XDG_CONFIG_HOME/kube-commander/</code>, or <code>~/.config/kube-commander/</code>. Create files yourself and restart after editing. Missing defaults are optional; missing explicitly supplied paths and invalid configuration are errors.</p>
+        <div class="table-wrap"><table><thead><tr><th>Setting</th><th>File or option</th><th>Reference</th></tr></thead><tbody>
+          <tr><td>Bookmarks</td><td><code>links.json</code> / <code>--links-config PATH</code></td><td><a href="#links">Links</a></td></tr>
+          <tr><td>Table columns</td><td><code>views.yaml</code> / <code>--views-config PATH</code></td><td><a href="#workspace">Workspace</a></td></tr>
+          <tr><td>SSH routes</td><td><code>ssh.json</code> / <code>--ssh-config PATH</code></td><td><a href="#terminals">Terminals &amp; SSH</a></td></tr>
+          <tr><td>Palette</td><td><code>--theme dark|light|dracula|gruvbox|tokyo-night|catppuccin-mocha|catppuccin-latte|rose-pine|nord</code></td><td>Interactive themes are not saved</td></tr>
+          <tr><td>Connection</td><td><code>--kubeconfig PATH</code>, <code>--context NAME</code>, <code>-n NAME</code> / <code>-A</code></td><td><a href="#connect">Context selection</a></td></tr>
+          <tr><td>Refresh</td><td><code>--refresh-seconds N</code> (default 15)</td><td><kbd>r</kbd> still forces a read</td></tr>
+          <tr><td>Repository root</td><td><code>--repos</code>, <code>--repos-dir PATH</code>; default working directory</td><td><a href="#repositories">Local repositories</a></td></tr>
+          <tr><td>Editor</td><td><code>$EDITOR</code>; Vim when unset</td><td>Runs on the TUI's host</td></tr>
+          <tr><td>History</td><td><code>--prometheus-url</code>, <code>--prometheus-context</code>, <code>--prometheus-cluster</code>, <code>--prometheus-ca</code>, <code>--grafana-url</code></td><td><a href="#metrics">Metrics</a></td></tr>
+          <tr><td>Web / offline</td><td><code>--web</code>, <code>--port 7878</code>, <code>--demo</code></td><td><a href="#web">Local web</a></td></tr>
+          <tr><td>CLI reference</td><td><code>--help</code> / <code>--version</code></td><td>Options supported by your installed build</td></tr>
+        </tbody></table></div>
+        <p class="small">TUI-only options cannot be combined with --web. Keep kubeconfigs, private host mappings, keys, internal bookmarks, and tokens outside the repository. No local settings are synchronized or automatically written back.</p>
+      </section>
+
+      <section id="troubleshooting" class="doc" data-doc data-keywords="troubleshooting errors not found missing kubeconfig KUBECONFIG permissions RBAC forbidden partial unavailable metrics login SSO blank console minimum terminal unsupported limitations checksum">
+        <div class="section-head"><span class="section-number">17 / WHEN SOMETHING IS MISSING</span><span class="keys"><kbd>!</kbd> errors <kbd>F1</kbd> help</span></div>
+        <h2>Unavailable is useful information.</h2>
+        <div class="table-wrap"><table><thead><tr><th>Symptom</th><th>Check</th></tr></thead><tbody>
+          <tr><td>Command not found after install</td><td>Add <code>~/.local/bin</code> to PATH or run <code>~/.local/bin/kube-commander</code> directly.</td></tr>
+          <tr><td>Release asset missing</td><td>Only Darwin-arm64 is currently published. Build from source for other platforms; do not rename a different binary.</td></tr>
+          <tr><td>No contexts or startup fails</td><td>Run <code>kubectl config get-contexts</code> with the same explicit kubeconfig. Check the path, file permissions, and kubectl on PATH. The installer does not create cluster credentials.</td></tr>
+          <tr><td>Login/credential-plugin errors</td><td>Sign in with your provider before starting. Plugins must work without interactive input. The app does not grant access or replace your credentials.</td></tr>
+          <tr><td>PARTIAL inventory</td><td>Wait for pages; inspect <kbd>!</kbd> or the source report. Loaded counts are not complete totals. Completed pages survive a later failure.</td></tr>
+          <tr><td>No metrics or history</td><td>Check Metrics Server APIs/RBAC, or your reachable Prometheus URL, pinned context, cluster label, node-exporter series, authentication, and CA.</td></tr>
+          <tr><td>Routes/components missing</td><td>Check namespace and type/text filters, API discovery, and read permissions. Broaden scope explicitly for shared infrastructure; detection is evidence, not an installation guarantee.</td></tr>
+          <tr><td>New link/config not visible</td><td>Restart after editing. Check XDG/override paths and exact/wildcard precedence. Close/reopen the link menu after more Network pages arrive.</td></tr>
+          <tr><td>Keys type into a shell</td><td>F7 returns focus to resources. Finish filtering or close the form before using navigation shortcuts.</td></tr>
+          <tr><td>Small or blank-looking TUI</td><td>Use an interactive terminal of at least 65 × 18 cells; enlarge it for the inspector/console. Split mode needs at least 130 × 19.</td></tr>
+        </tbody></table></div>
+        <p><strong>Not implemented:</strong> a general built-in YAML editor, live log streaming, Argo sync/submit/delete, K9s plugin/sort configuration imports, multiuser web authentication, or a persistent audit trail.</p>
+        <p class="small">This site is static documentation, not the application. No cluster connection, token, or live command is needed to read it. GIFs are real recordings of synthetic offline demos; reduced-motion preferences show still images instead.</p>
+      </section>
+
+      <footer><strong>Kube Commander</strong> · Built with Rust · MIT<br><a href="https://github.com/asancheza/kube-commander">Source</a> · <a href="https://github.com/asancheza/kube-commander/releases">Releases</a> · <a href="https://github.com/asancheza/kube-commander/blob/main/README.md">README</a> · <a href="https://github.com/asancheza/kube-commander/blob/main/ARCHITECTURE.md">Architecture</a> · <a href="#start">Back to top</a></footer>
+    </main>
+  </div>
+  <div id="status" class="status" role="status" aria-live="polite"></div>
+</body>
+</html>

@@ -1032,15 +1032,22 @@ impl Backend {
             }
             Request::Bootstrap { preferred } => {
                 self.report("Reading kubeconfig contexts…");
-                let output = self.run(
-                    &[
-                        "config".into(),
-                        "get-contexts".into(),
-                        "-o".into(),
-                        "name".into(),
-                    ],
-                    Duration::from_secs(20),
-                )?;
+                let output = self
+                    .run(
+                        &[
+                            "config".into(),
+                            "get-contexts".into(),
+                            "-o".into(),
+                            "name".into(),
+                        ],
+                        Duration::from_secs(20),
+                    )
+                    .with_context(|| {
+                        format!(
+                            "Cannot read kubeconfig contexts.\n\n{}\n\nkubectl error",
+                            crate::config::kubeconfig_help(self.kubeconfig.as_deref())
+                        )
+                    })?;
                 let mut contexts: Vec<String> = output
                     .lines()
                     .filter(|line| !line.is_empty())
@@ -1049,12 +1056,14 @@ impl Backend {
                 contexts.sort();
                 ensure!(
                     !contexts.is_empty(),
-                    "No contexts in kubeconfig. Configure kubectl or pass --kubeconfig."
+                    "No contexts in kubeconfig.\n\n{}",
+                    crate::config::kubeconfig_help(self.kubeconfig.as_deref())
                 );
                 let current = preferred.unwrap_or_default();
                 ensure!(
                     current.is_empty() || contexts.contains(&current),
-                    "Context '{current}' is not in kubeconfig. Choose one with --context."
+                    "Context '{current}' is not in kubeconfig. Choose one with --context.\n\n{}",
+                    crate::config::kubeconfig_help(self.kubeconfig.as_deref())
                 );
                 Ok(Response::Bootstrap { contexts, current })
             }
@@ -2746,6 +2755,39 @@ esac"#,
                 .iter()
                 .all(|record| !record.command.contains("sensitive-output"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_errors_include_kubeconfig_paths_and_recovery_steps() {
+        for (script, preferred, expected) in [
+            ("printf ''", None, "No contexts in kubeconfig"),
+            (
+                "printf 'permission denied' >&2; exit 1",
+                None,
+                "permission denied",
+            ),
+            (
+                "printf 'available-context\\n'",
+                Some("missing-context".to_owned()),
+                "not in kubeconfig",
+            ),
+        ] {
+            let (_dir, mut backend) = fake_backend(script);
+            let config = tempfile::tempdir().unwrap();
+            let missing = config.path().join("missing-config");
+            backend.kubeconfig = Some(missing.clone());
+            let error = backend
+                .execute(Request::Bootstrap { preferred })
+                .err()
+                .unwrap();
+            let report = format!("{error:#}");
+            assert!(report.contains(expected), "{report}");
+            assert!(report.contains(&missing.display().to_string()));
+            assert!(report.contains("[not found]"));
+            assert!(report.contains("KUBECONFIG does not need to be exported"));
+            assert!(report.contains("kube-commander --kubeconfig /path/to/config"));
+        }
     }
 
     #[cfg(unix)]

@@ -18,6 +18,11 @@ Actual recordings of `--demo` mode using synthetic data. They do not connect to 
 
 ![TUI: metric grouping, CPU/RAM sorting, and switching charts and history windows](docs/media/tui-metrics.gif)
 
+Light-mode recordings: [navigation and inspection](docs/media/tui-navigation-light.gif),
+[metrics](docs/media/tui-metrics-light.gif), and the
+[local web interface](docs/media/web-demo-light.gif). The website switches all
+recordings and reduced-motion posters with its Light/Dark selector.
+
 Read [CODE_GUIDE.md](CODE_GUIDE.md) for an English walkthrough of the code, or [ARCHITECTURE.md](ARCHITECTURE.md) for the worker, incremental loading, and safeguards.
 For personal dashboards and daily operations bookmarks, see the [custom links setup and troubleshooting guide](docs/custom-links.md).
 
@@ -75,13 +80,31 @@ cargo run -- --web --context staging -n payments --port 7878
 
 Without `--kubeconfig`, `kubectl` uses `KUBECONFIG` or `~/.kube/config`, including merged configurations and credential plugins. Without `--context`, both the TUI and web interface show an initial selector: **no cluster is queried until you choose one**. Passing `--context` makes that choice explicit and skips the selector. Changing context in the application does not modify your kubeconfig. The initial scope is all namespaces; use `-n` to restrict it. `--refresh-seconds 30` changes the automatic refresh interval, which defaults to 15 s.
 
+Exporting `KUBECONFIG` is unnecessary when using `~/.kube/config`. The TUI
+startup screen and context picker show the effective source; press **F1** in
+the picker or normal resource navigation for paths, file-status diagnostics,
+and recovery steps. Bootstrap errors include the same guidance while retaining
+the original kubectl error. Reports inspect file metadata, never credentials
+or kubeconfig contents, and do not replace kubectl's parsing/merge behavior.
+These startup diagnostics are development changes and are not in the published
+v0.1.0 binary yet; a new release is required for installed binaries to receive them.
+
 Authentication plugins must be able to run without interactive input: sign in with your provider before opening the application. The TUI shows the query or page currently loading. Overview queries multiple sources and displays them progressively: nodes and capacity first, then Warning events, then workloads. Events publish each page's latest-20 sample without waiting for the complete list; a later failure preserves that sample as partial. Pending panels animate; progress counts completed sources, including errors, rather than estimating a download percentage. Incomplete inventory counts are labeled `PARTIAL` and increase with each page; they do not represent cluster totals until loading finishes. This can take longer than listing nodes alone, especially with SSO. During a read, `1`-`9`, `Tab`, `c`, and `n` cancel the previous query and honor the requested navigation instead of ignoring the keys. If you press several, only the latest request is retained. Mutations are not interrupted. `Esc` cancels a read; an in-flight Prometheus HTTP request may take up to 8 s to finish. This shortcut does not cancel mutations.
 
 ## Project website
 
-The static landing page lives in [`docs/index.html`](docs/index.html) and reuses
-the recorded demos in `docs/media/`. No build tools or external dependencies
-are required.
+The [project website](https://asancheza.github.io/kube-commander/) keeps its
+landing page in [`docs/index.html`](docs/index.html), with installation,
+features, demos, and a documentation section linking to
+[`docs/guide.html`](docs/guide.html). Both pages share light/dark mode through
+`docs/site.css` and `docs/site.js`; `docs/landing.css` styles the landing page
+and `docs/guide.js` handles the guide's search and navigation. The landing page
+highlights twelve capabilities with workspace and Git demonstrations. The guide
+includes searchable feature guides, an interface comparison, configuration
+examples, a keyboard reference, and real offline recordings in
+`docs/media/`. Light/dark mode follows the system initially and remembers an
+explicit browser choice; reduced-motion preferences display static GIF
+posters. No build tools, CDNs, or external runtime dependencies are required.
 
 A repository administrator can publish it from **Settings > Pages > Build and
 deployment > Deploy from a branch**, selecting **main** and **/docs**, then
@@ -98,10 +121,11 @@ Private configuration lives on the machine running the application, not in Kuber
 | TUI table columns | `views.yaml`; override with `--views-config PATH` | [Configurable views](#configurable-views-tui) |
 | Node SSH/bastion routes | `ssh.json`; override with `--ssh-config PATH` | [Node SSH](#node-ssh) |
 | TUI palette | `--theme dark`; Shift+T previews other themes | [Themes and command log](#themes-and-command-log-tui) |
+| Local web appearance | Light/Dark header button; choice saved in this browser | [Local web interface](#local-web-interface) |
 | Local repository catalog | Working directory; `--repos --repos-dir PATH` skips cluster selection | [Repository manager](#local-repository-manager) |
 | External editor | `$EDITOR`; Vim when unset | [Repository manager](#local-repository-manager) |
 
-Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. Create/edit files outside the repository and restart to reload them. The application does not save bookmarks, SSH routes, column configuration, or interactive theme changes. Links, SSH, themes, configurable views, repository management, and embedded terminals are TUI features; their TUI-only options cannot be combined with `--web`.
+Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. Create/edit files outside the repository and restart to reload them. The application does not save bookmarks, SSH routes, column configuration, or interactive TUI theme changes. Links, SSH, TUI palette selection, configurable views, repository management, and embedded terminals are TUI features; their TUI-only options cannot be combined with `--web`. The local web interface has its own Light/Dark control.
 
 ## Features
 
@@ -493,6 +517,14 @@ Do not commit corporate bastion mappings, credentials, or copied internal conver
 The application uses your credentials' existing permissions; it does not install components, elevate privileges, or grant RBAC permissions. Depending on the operation, you need to list/read resources, read `pods/log`, modify nodes/deployments, and create `pods/eviction`, along with any controller read permissions required by `kubectl drain`. RBAC denials are shown as errors.
 
 ### Local web interface
+
+Use the header's **sun/moon icon** to change the web palette; its tooltip and
+accessible label describe the available action.
+It follows your system preference until you choose explicitly, then remembers
+that choice in this browser. The button remains available while requests run.
+This is independent of the TUI's `--theme` flag and the documentation website's
+theme. **Web light mode is a development change and is not included in the
+published v0.1.0 binary yet; build from source or wait for a new release.**
 
 The server listens **only on `127.0.0.1`**. It validates `Host` and `Origin`, requires a random per-startup token on every API request, and does not enable CORS. Cluster resources are inserted as text, never as HTML. Static assets are embedded in the binary, with CSP and no CDNs or telemetry.
 

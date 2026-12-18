@@ -1,6 +1,42 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const themeButton = $("theme-toggle");
+const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
+const themeKey = "kube-commander-web-theme";
+let selectedTheme = null;
+
+try {
+  const saved = localStorage.getItem(themeKey);
+  if (saved === "dark" || saved === "light") selectedTheme = saved;
+  else if (saved !== null) console.warn("Ignoring an unrecognized web theme preference.");
+} catch (error) {
+  console.warn("The browser could not read the web theme preference.", error);
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const label = `Switch to ${theme === "light" ? "dark" : "light"} mode`;
+  themeButton.setAttribute("aria-label", label);
+  themeButton.title = label;
+}
+
+applyTheme(selectedTheme || (systemTheme.matches ? "light" : "dark"));
+themeButton.hidden = false;
+themeButton.addEventListener("click", () => {
+  selectedTheme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  applyTheme(selectedTheme);
+  try {
+    localStorage.setItem(themeKey, selectedTheme);
+  } catch (error) {
+    console.warn("The browser could not save the web theme preference.", error);
+    notice("Theme changed, but this browser could not save your preference.");
+  }
+});
+systemTheme.addEventListener("change", (event) => {
+  if (selectedTheme === null) applyTheme(event.matches ? "light" : "dark");
+});
+
 const token = document.querySelector('meta[name="kube-token"]').content;
 const kinds = ["nodes", "pods", "deployments", "namespaces", "resourcequotas"];
 const titles = { overview:"Overview", metrics:"Metrics", nodes: "Nodes", pods: "Pods", deployments: "Deployments", namespaces: "Namespaces", resourcequotas:"Resource quotas", argo:"Argo" };
@@ -51,7 +87,7 @@ function setBusy(value, message) {
   state.busy = value;
   document.body.classList.toggle("busy", value);
   for (const control of document.querySelectorAll("button, select, #namespace")) {
-    if (control.closest("dialog") || control.id === "help" || control.id === "full-details") continue;
+    if (control.closest("dialog") || ["help", "full-details", "theme-toggle"].includes(control.id)) continue;
     control.disabled = value;
   }
   if (!value) {
@@ -742,6 +778,7 @@ $("help").addEventListener("click", () => showText("Keyboard shortcuts", [
 ].join("\n")));
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]") || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (document.activeElement === themeButton && ["Enter", " "].includes(event.key)) return;
   if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
     if (event.key === "Escape" && document.activeElement === $("filter")) {
       $("filter").value = ""; $("filter").blur(); render();

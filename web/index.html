@@ -40,7 +40,13 @@
   <main>
     <header>
       <div class="breadcrumb">Workspace <span>/</span> <span id="breadcrumb-kind">Nodes</span></div>
-      <div class="header-right"><span id="mode" class="mode">CONNECTING</span><span class="avatar">KC</span></div>
+      <div class="header-right">
+        <button id="theme-toggle" class="button secondary" type="button" aria-label="Switch color theme" hidden>
+          <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></svg>
+          <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10Z"/></svg>
+        </button>
+        <span id="mode" class="mode">CONNECTING</span><span class="avatar">KC</span>
+      </div>
     </header>
     <section class="page">
       <div class="page-heading"><div><div class="eyebrow">CLUSTER EXPLORER</div><h1 id="page-title">Nodes<span class="title-dot">.</span></h1><p id="subtitle">Infrastructure at your fingertips.</p></div><button id="refresh" class="button secondary">↻ &nbsp; Refresh <kbd>R</kbd></button></div>

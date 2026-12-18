@@ -1,0 +1,58 @@
+.wrap { max-width: 1160px; margin: auto; padding: 0 1.5rem; }
+.landing header { border-bottom: 1px solid var(--line); }
+.landing nav { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 80px; flex-wrap: wrap; padding-top: 1rem; padding-bottom: 1rem; }
+.nav-links { display: flex; align-items: center; flex-wrap: wrap; gap: 1.3rem; font-size: .9rem; }
+.nav-links a { color: var(--muted); text-decoration: none; }
+.nav-links a:hover { color: var(--accent); }
+.landing main { max-width: 1160px; }
+.landing .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 3rem; align-items: center; padding-top: 6rem; padding-bottom: 5rem; }
+.landing h1 { font-size: clamp(2.6rem, 5vw, 4.5rem); line-height: 1.08; letter-spacing: -.065em; margin: 1.25rem 0; }
+.landing .lead { font-size: 1.1rem; max-width: 38rem; }
+.landing h2 { font-size: clamp(1.7rem, 3vw, 2.4rem); line-height: 1.2; letter-spacing: -.04em; margin: .8rem 0 1.2rem; }
+.landing h3 { font-size: 1.05rem; margin: 0 0 .6rem; }
+.landing section { padding-bottom: 5rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .8rem; margin-top: 2rem; }
+.landing .button { align-items: center; justify-content: center; padding: .7rem 1.2rem; }
+.landing .button:hover { border-color: var(--accent); }
+.terminal { margin: 0; min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow); background: #101722; }
+.terminal-bar { display: flex; gap: 6px; align-items: center; padding: .8rem 1rem; color: #a9bad0; background: #172335; font: .75rem ui-monospace, monospace; }
+.terminal-bar span:last-child { margin-left: .5rem; }
+.terminal img, .terminal picture { display: block; width: 100%; height: auto; }
+.terminal figcaption { padding: .7rem 1rem; color: #b6c5d9; font-size: .78rem; }
+.muted { color: var(--muted); }
+.install { background: linear-gradient(130deg, var(--raised), var(--panel)); border: 1px solid var(--line); border-radius: 16px; padding: 2.2rem; }
+.command-row { display: flex; min-width: 0; align-items: stretch; background: var(--code); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+.command-row pre { flex: 1; min-width: 0; padding: 1.2rem; font-size: .82rem; }
+.install-copy { border: 0; border-left: 1px solid var(--line); border-radius: 0; background: var(--raised); color: var(--accent); font-size: .85rem; font-weight: 650; }
+.notice { margin: 1rem 0 0; font-size: .88rem; color: var(--muted); }
+.notice strong { color: var(--warning); }
+.install details { margin-top: 1.3rem; color: var(--muted); font-size: .9rem; }
+.install summary { color: var(--text); }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-top: 2rem; }
+.landing .card { padding: 1.5rem; }
+.card .number { display: block; color: var(--accent); font: .8rem ui-monospace, monospace; margin-bottom: 1rem; }
+.landing .card p { font-size: .92rem; margin-bottom: 0; }
+.previews { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 2rem; align-items: stretch; }
+.previews .terminal { display: flex; flex-direction: column; }
+.previews figcaption { flex: 1; }
+#preview .terminal img { aspect-ratio: 4 / 3; object-fit: contain; background: var(--panel); }
+.documentation { border-top: 1px solid var(--line); padding-top: 3rem; }
+.guide-card { display: block; height: 100%; text-decoration: none; color: var(--text); }
+.guide-card:hover { border-color: var(--accent); color: var(--text); }
+.guide-card .small { display: block; color: var(--accent); margin-top: 1.2rem; }
+.landing footer { padding: 2rem 0; margin: 0; }
+.footer-row { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+
+@media (max-width: 850px) {
+  .landing .hero { grid-template-columns: minmax(0, 1fr); padding-top: 3rem; gap: 2rem; }
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .previews { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .wrap { padding: 0 1rem; }
+  .grid { grid-template-columns: minmax(0, 1fr); }
+  .install { padding: 1.3rem; }
+  .nav-links { gap: 1rem; font-size: .82rem; }
+  .command-row { flex-direction: column; }
+  .install-copy { padding: .7rem; border-left: 0; border-top: 1px solid var(--line); }
+}

@@ -301,6 +301,14 @@ impl App {
         self.dispatch(Request::Bootstrap { preferred }, "Reading kubeconfig…");
     }
 
+    pub fn kubeconfig_help(&self) -> String {
+        if self.demo {
+            "OFFLINE DEMO\nNo kubeconfig is loaded and no cluster is contacted.".into()
+        } else {
+            crate::config::kubeconfig_help(self.kubeconfig.as_deref())
+        }
+    }
+
     pub fn visible(&self) -> Vec<&Resource> {
         if self.filter.is_empty() && (self.view != View::Resources || self.kind != Kind::Network) {
             return self.rows.iter().collect();
@@ -2333,7 +2341,7 @@ impl App {
             KeyCode::Char('?') | KeyCode::F(1) => {
                 self.modal = Some(Modal::Text {
                     title: "Keyboard shortcuts".into(),
-                    body: HELP.into(),
+                    body: format!("{}\n\n{HELP}", self.kubeconfig_help()),
                     scroll: 0,
                 });
             }
@@ -2825,6 +2833,14 @@ impl App {
                     .cloned()
                     .collect();
                 match key.code {
+                    KeyCode::F(1) if *contexts => {
+                        self.modal = Some(Modal::Text {
+                            title: "Kubeconfig source · Esc close · c reopen contexts".into(),
+                            body: self.kubeconfig_help(),
+                            scroll: 0,
+                        });
+                        return;
+                    }
                     KeyCode::Down => {
                         *selected = (*selected + 1).min(filtered.len().saturating_sub(1))
                     }
@@ -3022,6 +3038,29 @@ Use --demo for an offline preview; mutations are disabled.";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_picker_and_general_help_explain_the_selected_kubeconfig_without_connecting() {
+        let mut app = App::new(None, true, None);
+        app.start(None);
+        app.demo = false;
+        app.kubeconfig = Some("/selected/test-config".into());
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Picker { contexts: true, .. })
+        ));
+        press(&mut app, KeyCode::F(1));
+        assert!(matches!(&app.modal, Some(Modal::Text { body, .. })
+            if body.contains("/selected/test-config") && body.contains("does not need to be exported")));
+        assert!(app.target.context.is_empty());
+        assert!(app.overview.is_none());
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::F(1));
+        assert!(matches!(&app.modal, Some(Modal::Text { body, .. })
+            if body.contains("/selected/test-config") && body.contains("F12")));
+        app.demo = true;
+        assert!(!app.kubeconfig_help().contains("/selected/test-config"));
+    }
 
     #[test]
     fn explorer_can_open_nodepools_directly_and_queues_selection_during_discovery() {
