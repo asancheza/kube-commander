@@ -34,7 +34,8 @@
 .product-shot { margin-top: 88px; padding: 9px 9px 0; border-radius: 20px 20px 0 0; background: linear-gradient(var(--code), var(--bg)); box-shadow: 0 -14px 0 -7px var(--panel), 0 -28px 0 -14px var(--code); }
 .product-shot img { border: 1px solid var(--line); border-radius: 12px; }
 .product-shot figcaption { padding: 14px 8px 28px; border: 0; text-align: center; }
-.product-section { max-width: 1280px; margin: 0 auto; padding: 108px 32px; border-top: 1px solid var(--line); }
+.product-section, .closing, .site-footer { max-width: 1280px; margin: 0 auto; }
+.product-section { padding: 108px 32px; border-top: 1px solid var(--line); }
 .section-intro { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; gap: 64px; margin-bottom: 58px; }
 .section-intro p { max-width: 440px; margin: 4px 0 0; }
 .section-intro .small { margin-top: 16px; font-size: 13px; }
