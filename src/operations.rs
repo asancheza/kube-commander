@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::{backend::Target, model::Resource};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     Scale { replicas: u32 },
     Suspend { suspend: bool },
@@ -13,7 +14,8 @@ pub enum Change {
     Delete { kind: DeleteKind },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DeleteKind {
     Pod,
     Job,

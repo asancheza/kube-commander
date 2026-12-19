@@ -122,15 +122,12 @@ pub enum Request {
         browser: Box<crate::repos::Browser>,
         op: Box<crate::repos::Op>,
     },
-    #[serde(skip)]
     Network {
         target: Target,
     },
-    #[serde(skip)]
     DiscoverTypes {
         target: Target,
     },
-    #[serde(skip)]
     JobLogs {
         target: Target,
         resource: Resource,
@@ -139,21 +136,17 @@ pub enum Request {
     PrepareSession {
         plan: Box<crate::sessions::Plan>,
     },
-    #[serde(skip)]
     Custom {
         target: Target,
         resource_type: crate::custom::Type,
     },
-    #[serde(skip)]
     Relations {
         target: Target,
         resource: Resource,
     },
-    #[serde(skip)]
     Permissions {
         target: Target,
     },
-    #[serde(skip)]
     Change {
         target: Target,
         resource: Resource,
@@ -618,7 +611,10 @@ pub fn demo(request: Request) -> Result<Reply> {
         Request::Custom {
             target,
             resource_type,
-        } => Response::Rows(demo_explorer(&resource_type, target.namespace.as_deref())?),
+        } => {
+            resource_type.validate()?;
+            Response::Rows(demo_explorer(&resource_type, target.namespace.as_deref())?)
+        }
         Request::Relations { target, resource } => {
             let body = crate::relations::report(&target, &resource, |ty, scope| {
                 if resource.uid.starts_with("demo-network-") {
@@ -738,6 +734,11 @@ impl Backend {
 
     pub fn with_prometheus(mut self, config: prometheus::Config) -> Self {
         self.prometheus = config;
+        self
+    }
+
+    pub fn with_command_log(mut self, log: crate::command_log::Log) -> Self {
+        self.command_log = log;
         self
     }
 
@@ -2095,6 +2096,20 @@ pub fn response_value(response: Response) -> Result<Value> {
         Response::Report { title, body } => {
             serde_json::json!({"type":"report","title":title,"body":body})
         }
+        Response::Network(inventory) => serde_json::json!({
+            "type":"network","rows":inventory.rows,"report":inventory.report,"partial":inventory.partial
+        }),
+        Response::DiscoveredTypes {
+            context,
+            types,
+            error,
+        } => serde_json::json!({"type":"types","context":context,"types":types,"error":error}),
+        Response::Relations { context, uid, body } => {
+            serde_json::json!({"type":"relations","context":context,"uid":uid,"body":body})
+        }
+        Response::RepoRows(rows, body) => {
+            serde_json::json!({"type":"repos","rows":rows,"body":body})
+        }
         _ => bail!("Response requires its interactive interface"),
     })
 }
@@ -2329,7 +2344,7 @@ mod tests {
             serde_json::from_value::<Request>(
                 json!({"op":"discover_types","target":{"context":"chosen","namespace":null}})
             )
-            .is_err()
+            .is_ok()
         );
     }
 
@@ -2424,7 +2439,7 @@ mod tests {
             serde_json::from_value::<Request>(
                 json!({"op":"network","target":{"context":"chosen","namespace":"payments"}})
             )
-            .is_err()
+            .is_ok()
         );
     }
 

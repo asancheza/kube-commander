@@ -1,6 +1,6 @@
 # Kube Commander
 
-A Kubernetes explorer written in Rust: a two-pane TUI inspired by Midnight Commander, a local web interface, and read-only CLI queries. All share the same `kubectl` backend, with Metrics Server support and optional Prometheus/Grafana integration. No CDNs, telemetry, or JavaScript dependencies.
+A Kubernetes explorer written in Rust: a two-pane TUI inspired by Midnight Commander, a local web interface, and noninteractive CLI commands. All share the same `kubectl` backend, with Metrics Server support and optional Prometheus/Grafana integration. CLI/web writes and real terminal sessions require explicit opt-in and confirmation. No CDNs, telemetry, or JavaScript dependencies.
 
 ## In action
 
@@ -127,7 +127,7 @@ Private configuration lives on the machine running the application, not in Kuber
 | Local repository catalog | Working directory; `--repos --repos-dir PATH` skips cluster selection | [Repository manager](#local-repository-manager) |
 | External editor | `$EDITOR`; Vim when unset | [Repository manager](#local-repository-manager) |
 
-Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. **Ctrl+R** reloads TUI views without restarting and preserves the previous configuration on failure. Web **View settings** validates edited YAML/JSON or reloads the configured file. Columns, sorting and panel settings persist locally; web preferences use browser storage. Bookmarks, SSH routes and price files still require restart. SSH, bookmarks, repository management, terminals and `--theme` remain TUI-only; `--views-config` also works with web and CLI.
+Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. **Ctrl+R** reloads TUI views without restarting and preserves the previous configuration on failure. Web **View settings** validates edited YAML/JSON or reloads the configured file. Columns, sorting and panel settings persist locally; web preferences use browser storage. Server bookmarks, SSH routes and price files still require restart. `--repos-dir`, `--ssh-config`, `--links-config` and `--views-config` also work with web and CLI; `--theme` selects a TUI palette.
 
 ## Features
 
@@ -135,19 +135,19 @@ Missing default configuration files are optional; a missing explicitly supplied 
 |---|---|
 | Overview (home) | Cluster name/API server version, node/workload health, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
 | Nodes | Readiness, version, cordoned state, readable details, JSON, SSH, cordon, uncordon, and drain |
-| Pods | Namespace, status, readiness, restarts, JSON, container logs, and TUI container shells/port-forwards |
-| Deployments | Ready/updated replicas, rollout status, JSON, rollout restart, and guarded replica scaling in the TUI |
+| Pods | Namespace, status, readiness, restarts, JSON, container logs, shells and localhost port-forwards |
+| Deployments | Ready/updated replicas, rollout status, JSON, rollout restart, and guarded replica scaling |
 | Namespaces | Listing, status, and namespace selection |
 | Metrics | CPU/RAM by node, namespace, and pod; Prometheus history and a Grafana link |
 | Argo | Read-only Applications sync/health, ApplicationSet controller conditions, and Workflow phases/details |
 | Quotas | Namespace ResourceQuota limits and usage, structured editing, review, and guarded updates |
 | Events | Dedicated Normal/Warning browser with namespace, resource, reason and seconds-lookback filters |
 | RBAC | Read-only user/group/service-account tracing through bindings, roles and effective grant rules |
-| Explorer (TUI) | CRDs and served custom resources, Jobs, CronJobs, Services, PVCs, PVs, and StorageClasses |
-| Network (TUI) | Namespace-scoped hostnames/routes, Services, EndpointSlices, policies, and DNS/Envoy/Contour component evidence; read-only backend tracing |
-| Repositories (TUI) | Local Git repository discovery, file previews, external editing, diffs, and explicitly confirmed file/Git/PR actions |
-| Custom links (TUI) | Personal/global/context bookmarks, loaded HTTPProxy links, and explicit default-browser opening |
-| Utility pods | BusyBox/Netshoot presets with tool/permission explanations; confirmed creation in web and create/attach sessions in TUI |
+| Explorer | CRDs and served custom resources, Jobs, CronJobs, Services, PVCs, PVs, and StorageClasses; core Secrets excluded |
+| Network | Namespace-scoped hostnames/routes, Services, EndpointSlices, policies, and DNS/Envoy/Contour component evidence; read-only backend tracing |
+| Repositories | Local Git discovery, file previews, diffs, editors, and explicitly confirmed file/Git/PR actions |
+| Custom links | Personal/global/context bookmarks, loaded HTTPProxy links, and explicit opening |
+| Utility pods | BusyBox/Netshoot presets, create-only operations and attached managed sessions |
 
 The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Left/Right selects a health card; Enter opens its resource list. Up/Down selects a warning group; Enter opens that warning. Web cards have direct resource-list buttons. Each warning-group count describes the latest-20 sample, not historical cluster totals; F3 opens the full snapshot.
 
@@ -159,19 +159,32 @@ RBAC reads Roles, ClusterRoles, RoleBindings and ClusterRoleBindings with your c
 
 ### Noninteractive CLI and diagnostics
 
-The CLI is read-only, requires an explicit context for cluster queries, and supports table/JSON output. `info` reads local metadata only; demo and benchmark never contact Kubernetes.
+The CLI requires an explicit context for cluster queries and supports table/JSON output. Repository commands and local bookmarks do not require Kubernetes. `info` reads local metadata only; demo and benchmark never contact Kubernetes.
+
+Network, Explorer, relationships, permissions and Job logs reuse the TUI backend. Sensitive commands show a preview by default: execution requires **both `--allow-sensitive` and the exact `--confirm` value printed in the preview**. There is no generic `--yes`, implicit staging/push, force deletion, or admission bypass. Demo never runs local Git, real sessions, or mutations. Use each command's `--help` for its required resource, namespace, intent and confirmation.
 
 ```bash
 kube-commander info
+kube-commander contexts --output json
 kube-commander get pods --context staging -n payments --sort RESTARTS --descending
 kube-commander get nodes --demo --output json
 kube-commander overview --context staging --output json
-kube-commander metrics --context staging
+kube-commander metrics --context staging --range 6h
 kube-commander events --context staging -n payments --event-type Warning --reason BackOff --since-seconds 3600
 kube-commander rbac --context staging --subject-kind User --subject alice --groups developers,oncall
 kube-commander rbac --context staging --subject-kind ServiceAccount --subject default --subject-namespace payments
 kube-commander logs gateway --context staging -n payments
+kube-commander network --demo --output json
+kube-commander explorer --help
+kube-commander scale --help
+kube-commander delete --help
+kube-commander quota --help
+kube-commander repo --help
+kube-commander bookmarks --help
+kube-commander session --help
 ```
+
+CLI sessions use your interactive terminal and retain their selected context/namespace. `Ctrl+]` stops the managed session; SSH, exec, local shells and editors are unrestricted programs with your permissions, not a command allowlist or sandbox. Port-forwards bind only localhost.
 
 **Shift+D** in TUI or **Diagnostics** in web selects `info`, `overview`, `resources`, `events`, `rbac`, `config`, and/or `metrics`. RBAC requires a selected subject. Review the redacted JSON preview before typing `EXPORT` in TUI or acknowledging review before browser download. Nothing is uploaded. Export is bounded to 8 MiB; TUI/CLI create a new private file and refuse overwrite. A failed source is explicit; deselect it if unavailable. No kubeconfig contents or logs are collected. Structured credentials, environment values, annotations and common textual/URL credential patterns are redacted, but **arbitrary messages can still contain sensitive information**.
 
@@ -421,7 +434,7 @@ Press `f` outside Metrics, or start without Kubernetes context selection using `
 
 Press `e` on a text file to use `$EDITOR`. When unset, Vim starts in non-compatible mode with filetype detection/plugins/indentation, syntax highlighting, line numbers, ruler, command display, and a status line enabled. It still loads your normal Vim configuration; no `.vimrc` is written. An explicitly configured `$EDITOR` and its arguments are left unchanged. Editor arguments are parsed directly, not evaluated by a shell. Files must be regular UTF-8 text without NUL bytes and at most 1 MiB. Symlinks and `.git` paths are blocked. Editing temporarily restores the host terminal, then returns to the TUI and refreshes.
 
-Space/F2 opens actions for creating an empty file, staging one selected file, creating/switching a branch, committing existing staged changes, pushing to an existing remote, or creating a PR with an explicit base/title/body/draft choice. Tab selects form fields; type `RUN` in the confirmation field and press Ctrl+S to execute. Esc cancels. New files never overwrite existing files, directory staging is rejected, commit does not stage implicitly, push does not force, and PR creation does not push or merge. Git identity/hooks and existing `gh` authentication are used. These are local operations with your permissions, disabled in demo and the web API.
+Space/F2 opens actions for creating an empty file, staging one selected file, creating/switching a branch, committing existing staged changes, pushing to an existing remote, or creating a PR with an explicit base/title/body/draft choice. Tab selects form fields; type `RUN` in the confirmation field and press Ctrl+S to execute. Esc cancels. New files never overwrite existing files, directory staging is rejected, commit does not stage implicitly, push does not force, and PR creation does not push or merge. Git identity/hooks and existing `gh` authentication are used. These are local operations with your permissions, disabled in demo. CLI/web equivalents require `--allow-sensitive` and exact confirmation.
 
 ### Custom links: Personal, Global, and Cluster
 
@@ -464,21 +477,21 @@ Each local tab starts with the selected context and namespace using a private te
 
 Existing tabs retain their initial context/namespace when you change the application's selection. Labels and `KUBE_COMMANDER_CONTEXT` / `KUBE_COMMANDER_NAMESPACE` describe that initial selection, not subsequent shell changes. Startup scripts and explicit configuration/flags can override it. AWS/Azure commands use your existing CLI installations and login sessions; credentials are not inferred from component detection.
 
-This is an unrestricted shell running with your permissions, not a Kubernetes sandbox: commands bypass the application's mutation confirmations. Do not assume closing a shell manages deliberately detached/background jobs. Automatic refresh pauses while terminal input has focus; returning to resources invalidates cached views and refreshes. The console is disabled in demo mode and is not exposed by the web API.
+This is an unrestricted shell running with your permissions, not a Kubernetes sandbox: commands bypass the application's mutation confirmations. Do not assume closing a shell manages deliberately detached/background jobs. TUI automatic refresh pauses while terminal input has focus; returning to resources invalidates cached views and refreshes. The console is disabled in demo mode. CLI/web can start managed local shells with `--allow-sensitive` and exact confirmation.
 
-### Container shells and port-forwards (TUI)
+### Container shells and port-forwards
 
 In Pods, select a pod and press `e` (or Space → Open container shell). Choose the container and `/bin/sh` or `/bin/bash` with Left/Right, then `Ctrl+S` to start. The backend checks the pod UID and current container state before launching `kubectl exec -it`; the chosen shell must exist in the image. Commands execute with your Kubernetes/container permissions and can change workloads; they do not pass through the application's mutation confirmation API. No shell is installed and there is no automatic fallback.
 
 Press `p` to configure a TCP port-forward. A selected pod or Service prefills the form; otherwise type `pod/NAME` or `service/NAME`, an explicit namespace, and local/remote ports. For a Service, use `spec.ports[].port`, not `targetPort`; selectorless Services and non-TCP Service ports are rejected. Only `127.0.0.1` is bound. Occupied ports and authorization/connection failures remain visible in the session output. `STARTING` becomes `LISTENING` only after kubectl reports the local listener; this does not guarantee application health.
 
-Context and namespace are explicit process arguments and remain fixed when you switch the main view. Existing forwards stay alive while you browse. Exec/forward tabs, including successful exits, remain visible until explicitly closed with `Ctrl+]` or F9 → Delete. Closing or quitting stops/reaps the managed local kubectl process; this is not a guarantee that arbitrary commands already started inside a container are terminated. Both features are disabled in demo mode and unavailable through the web API.
+Context and namespace are explicit process arguments and remain fixed when you switch the main view. Existing forwards stay alive while you browse. Exec/forward tabs, including successful exits, remain visible until explicitly closed with `Ctrl+]` or F9 → Delete. Closing or quitting stops/reaps the managed local kubectl process; this is not a guarantee that arbitrary commands already started inside a container are terminated. Both features are disabled in demo mode. CLI `session` commands and web Sessions expose the same managed operations behind `--allow-sensitive` and exact confirmation.
 
 ### BusyBox and Netshoot utility pods
 
 In TUI, use **Space/F2 → Create utility pod (BusyBox)**, including on an empty resource list. Select a live context first. The form prefills the selected object's namespace (or selected Namespace), otherwise the current namespace or explicit `default`. F2 inside the form cycles BusyBox/Netshoot presets with tool/permission explanations. Edit namespace, name and image; type **RUN** and press **Ctrl+S** to create and attach. Esc cancels. Demo never creates pods. Registry, RBAC, admission and PodSecurity failures stay visible in the UTILITY tab.
 
-Web Pods offers separately confirmed creation, not terminal attachment. Exact namespace/name confirmation and server dry-run precede creation. Open a shell separately with `kubectl --context CONTEXT -n NAMESPACE exec -it POD_NAME -- /bin/sh` (requires `pods/exec`). Delete the pod explicitly afterward.
+Web Pods offers separately confirmed creation: exact namespace/name confirmation and server dry-run precede creation. Web Sessions and CLI `session` also offer attached BusyBox/Netshoot sessions with `--allow-sensitive` and exact confirmation. Attachment requires the appropriate Kubernetes permissions; inspect and explicitly delete any Pod left behind afterward.
 
 The default image is `busybox:1.37`, with `/bin/sh -i`, `wget`, and `nslookup` (not `curl`). Use an organization-approved image containing `/bin/sh` if required. For example, inside the pod:
 
@@ -492,7 +505,7 @@ BusyBox is intentionally small: it does not include `curl`, `tcpdump`, or Midnig
 
 The pod uses `restartPolicy: Never`, no mounted service-account token, CPU/memory requests of `10m`/`16Mi`, limits of `250m`/`128Mi`, and a one-hour active deadline. The UTILITY tab retains output and exit status until you explicitly close it. No privileged or host-network settings are added. `kubectl run --rm` requests deletion when the attached session ends normally. Interrupted connections, tab closure, or application exit can leave the Pod object behind; the active deadline stops its workload but does not delete the object. If needed, explicitly inspect and delete only your created pod with `kubectl --context=CONTEXT -n NAMESPACE delete pod POD_NAME`. Nothing is deleted automatically by name on tab closure.
 
-### Explorer, workloads, storage, and permissions (TUI)
+### Explorer, workloads, storage, and permissions
 
 Press `9` to open Explorer's type selector and type `nodepools`; Enter lists the objects directly, using the API group, served version, and scope advertised by `kubectl api-resources`. This does not require permission to list CRD definitions. The search matches kind, plural, and API group. Namespaced resources honor the namespace filter; cluster-scoped resources such as Karpenter NodePools do not. The generic viewer does not edit NodePool specs or infer that a particular cloud provider supports Karpenter.
 
@@ -524,7 +537,7 @@ The source bar distinguishes an API that is **not served**, an available API wit
 
 ## Node SSH
 
-The TUI opens an embedded terminal panel using the installed `ssh` or `tsh` client, keeping the context and node visible. Interactive SSH is not exposed by the web API and is disabled in `--demo`.
+Managed SSH uses the installed `ssh` or `tsh` client, keeping the context and node visible. The TUI opens an embedded panel; CLI `session` and web Sessions offer the same selected-node or manual-address plans with `--allow-sensitive` and exact confirmation. SSH is disabled in `--demo`.
 
 Keep real context names, bastions, and usernames in the private SSH configuration **outside the repository**. The application does not include company-specific routes. Kubeconfig files, SSH keys, and authentication sessions must also remain outside the repository. The optional repository-root `ssh.local.json` filename is ignored by Git, but an external file is preferred.
 
@@ -560,7 +573,7 @@ Manual mode accepts an explicit IPv4/IPv6 address and uses the selected context'
 
 Type directly into the embedded shell. `Ctrl+C` interrupts the remote command, and Esc is passed through for terminal editors. Run `exit` to close the tab normally, or press **`Ctrl+]`** to disconnect locally. The lower panel resizes with the TUI and displays an agent-forwarding warning when enabled. `F7` returns focus to application navigation without disconnecting; automatic refresh pauses while the terminal is focused. Failed connections keep their terminal output visible until `Ctrl+]` closes that tab.
 
-For a single command such as `uptime` or `ls /tmp`, select a Node and press **Shift+S**, or Space -> **Run SSH command**. The form pins the context, node, and UID; type one command and press **Ctrl+S** to execute, **Ctrl+U** to clear, or Esc to cancel. The backend rechecks the node UID and InternalIP using the existing SSH route. No interactive remote shell/PTY is requested; the remote login shell interprets the command, including quoting and pipes. Output and exit status remain in an **SSH CMD** tab after completion; F7 returns to resources and Ctrl+] closes the tab. Commands run with your remote login permissions and can modify the node; they bypass Kubernetes mutation confirmations. Login/host-key prompts can still appear according to your route and SSH configuration. This is TUI-only and disabled in demo mode.
+For a single command such as `uptime` or `ls /tmp`, select a Node and press **Shift+S**, or Space -> **Run SSH command**. The form pins the context, node, and UID; type one command and press **Ctrl+S** to execute, **Ctrl+U** to clear, or Esc to cancel. The backend rechecks the node UID and InternalIP using the existing SSH route. No interactive remote shell/PTY is requested; the remote login shell interprets the command, including quoting and pipes. Output and exit status remain in an **SSH CMD** tab after completion; F7 returns to resources and Ctrl+] closes the tab. Commands run with your remote login permissions and can modify the node; they bypass Kubernetes mutation confirmations. Login/host-key prompts can still appear according to your route and SSH configuration. CLI/web selected-node SSH sessions also accept a remote command with sensitive opt-in and exact confirmation; demo rejects execution.
 
 With `"transport": "ssh"` and a bastion, the command uses **ProxyJump** (`ssh -J user@bastion user@node-ip`), which normally does not require agent forwarding. Omit `bastion` for direct SSH. Both user fields are optional: `bastion_user` defaults to `user` when provided; if neither is set, the SSH client uses its normal configuration and login defaults, as in `ssh -J jump.example.com node-ip`. OpenSSH handles existing identities, certificates, and SSH configuration; the jump host uses your normal OpenSSH configuration.
 
@@ -604,7 +617,20 @@ The server listens **only on `127.0.0.1`**. It validates `Host` and `Origin`, re
 
 **This is not a multiuser dashboard.** Anyone or any process with access to that local port can load the page and operate using your credentials. Do not expose it through a proxy, tunnel, or port-forward, or on a shared machine. The token protects against requests from other sites, not other local users. There is no multiuser authentication, role management, or persistent audit log.
 
-Only one command may run at a time per server; concurrent requests receive `409`. Do not close the browser during a mutation: closing the page does not necessarily cancel the command. `Ctrl+C` on the server lets in-flight requests finish.
+Only one backend command may run at a time per server. Up to eight reads can wait for at most 30 seconds, allowing split panes to load without overlapping execution; a full queue or expired wait returns `409`. Sensitive operations are never queued or retried: they return `409` when the backend is busy. Do not close the browser during a mutation: closing the page does not necessarily cancel the command. `Ctrl+C` on the server lets in-flight requests finish.
+
+The web now provides API Explorer, Network/source evidence, relationship and permission reports, Job logs, reviewed scale/delete/CronJob actions, repository browsing/Git operations, bookmarks, command history, and managed PTY sessions. **Split workspaces** opens independent same-origin panes with separate navigation, scope and selection. The TUI's eleven named palettes and terminal-native shortcuts are not browser settings; web keeps its own light/dark controls.
+
+Web starts read-only. Opt in to confirmed Kubernetes writes, Git actions and real terminals explicitly:
+
+```bash
+kube-commander --web --allow-sensitive --context staging \
+  --repos-dir /path/to/local/repositories --ssh-config /path/to/ssh.json
+```
+
+Local repository/bookmark tools also work without a Kubernetes context or valid kubeconfig. Repository requests are confined to the server's `--repos-dir`; traversal, `.git` access and symlink file browsing are rejected. Git operations require `RUN`. Editing uses a managed `$EDITOR`/Vim PTY. Sessions support real keyboard input, paste, resize, ANSI colors, scrollback, interrupt and explicit close. At most eight sessions are retained, and an unmonitored session's lease expires after 45 seconds. Closing a session stops/reaps owned local processes; remote jobs and utility Pod objects can still require explicit cleanup. Browser disconnect never retries or relaunches a session.
+
+Terminal polling/input does not wait behind the Kubernetes request gate. Web inventories still return complete responses rather than the TUI's incremental page stream; CLI commands return one result and do not have visual split panes. Command history is an in-memory troubleshooting aid, not a persistent audit trail.
 
 ## Build and install
 

@@ -19,6 +19,7 @@
     <div class="namespace-control"><input id="namespace" placeholder="* All namespaces" list="namespace-options" aria-label="Namespace; blank for all"><button id="apply-namespace" title="Apply namespace" aria-label="Apply namespace">↵</button></div>
     <datalist id="namespace-options"></datalist>
     <button id="load-namespaces" class="text-button">Load namespace suggestions</button>
+    <button id="cluster-connect" class="text-button">Choose / reconnect cluster</button>
     <div class="workspace-label resources-label">Resources</div>
     <nav aria-label="Resource types">
       <button class="nav-item active" data-kind="overview"><span>◉ &nbsp; Overview</span><kbd>1</kbd></button>
@@ -31,6 +32,12 @@
       <button class="nav-item" data-kind="argo"><span>⧉ &nbsp; Argo</span><kbd>8</kbd></button>
       <button class="nav-item" data-kind="events"><span>◷ &nbsp; Events</span><kbd>E</kbd></button>
       <button class="nav-item" data-kind="rbac"><span>◇ &nbsp; RBAC explorer</span><kbd>B</kbd></button>
+      <button class="nav-item" data-kind="explorer"><span>⊞ &nbsp; API explorer</span></button>
+      <button class="nav-item" data-kind="network"><span>⇄ &nbsp; Network</span></button>
+      <button class="nav-item" data-kind="repos"><span>⌘ &nbsp; Repositories</span></button>
+      <button class="nav-item" data-kind="bookmarks"><span>↗ &nbsp; Bookmarks</span></button>
+      <button class="nav-item" data-kind="sessions"><span>›_ &nbsp; Terminal sessions</span></button>
+      <button class="nav-item" data-kind="commands"><span>◷ &nbsp; Command history</span></button>
     </nav>
     <div class="sidebar-bottom">
       <div class="local-note"><span class="live-dot"></span> Local connection only</div>
@@ -43,6 +50,7 @@
     <header>
       <div class="breadcrumb">Workspace <span>/</span> <span id="breadcrumb-kind">Nodes</span></div>
       <div class="header-right">
+        <button id="split-open" class="button secondary" type="button">Split workspaces</button>
         <button id="theme-toggle" class="button secondary" type="button" aria-label="Switch color theme" hidden>
           <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></svg>
           <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10Z"/></svg>
@@ -58,6 +66,67 @@
         <div class="stat"><span class="stat-label">NEEDS ATTENTION</span><div><strong id="stat-attention" class="amber">—</strong><span class="stat-icon amber">◷</span></div><small>Review before taking action</small></div>
       </div>
       <div id="notice" class="notice" role="status" hidden></div>
+      <p id="sensitive-note" class="safety-note">Sensitive operations are disabled until the server explicitly enables them.</p>
+      <form id="explorer-controls" class="feature-controls" hidden>
+        <label>Search API types <input id="type-search" type="search" maxlength="256" placeholder="Job, Service, CRD…"></label>
+        <label>Discovered type <select id="resource-type" aria-label="Discovered Kubernetes API type"></select></label>
+        <button id="type-open" class="button secondary">Load inventory</button>
+        <button id="type-discover" class="button secondary" type="button">Discover types</button>
+        <p id="type-evidence">Discovery is read-only; list permissions and scope may vary.</p>
+      </form>
+      <section id="network-controls" class="feature-controls" hidden>
+        <label>Network type <select id="network-type"><option value="">All resources</option><option>Service</option><option>EndpointSlice</option><option>Ingress</option><option>IngressRoute</option><option>HTTPProxy</option><option>HTTPRoute</option><option>Gateway</option><option>ReferenceGrant</option><option>NetworkPolicy</option><option>CiliumNetworkPolicy</option><option value="Pod">Component Pods</option></select></label>
+        <button id="network-evidence" class="button secondary">Inventory / route evidence</button>
+        <p>Configured routes and component evidence, not reachability tests or installation guarantees. Namespace filtering may exclude shared components.</p>
+        <details><summary>Source availability</summary><pre id="network-sources" tabindex="0"></pre></details>
+      </section>
+      <section id="repos-controls" class="feature-controls" hidden>
+        <p id="repo-location"></p>
+        <button id="repo-root" class="button secondary">Repository list</button>
+        <button id="repo-up" class="button secondary">Parent directory</button>
+        <button id="repo-open" class="button secondary">Open selection</button>
+        <button id="repo-edit" class="button secondary" data-sensitive>Edit selected file…</button>
+        <button id="repo-diff" class="button secondary">Working / staged diff</button>
+        <label>Git operation <select id="repo-operation"><option value="new_file">Create empty file</option><option value="stage">Stage file</option><option value="branch">Create / switch branch</option><option value="commit">Commit staged changes</option><option value="push">Push branch</option><option value="pull_request">Create pull request</option></select></label>
+        <button id="repo-apply" class="button secondary" data-sensitive>Review Git operation</button>
+      </section>
+      <section id="bookmarks-view" class="metric-card" hidden>
+        <h2>Personal, global and context links</h2>
+        <p class="muted">Configured server links are read-only. Personal links stay in this browser; opening a link is always explicit.</p>
+        <div id="bookmark-entries" class="bookmark-entries"></div>
+        <form id="bookmark-form" class="feature-controls">
+          <label>Name <input id="bookmark-name" required maxlength="256"></label>
+          <label>HTTP(S) URL <input id="bookmark-url" type="url" required maxlength="4096"></label>
+          <label>Personal scope <select id="bookmark-scope"><option value="personal">All contexts</option><option value="context">Selected context</option></select></label>
+          <button class="button secondary">Save personal link</button>
+        </form>
+      </section>
+      <section id="sessions-view" class="metric-card" hidden>
+        <div class="session-toolbar"><h2>Managed PTY sessions</h2><button id="session-new" class="button secondary" data-sensitive>New session</button><button id="session-list" class="button secondary">List server sessions</button></div>
+        <p class="muted">No automatic launch or reconnect. At most 8 server sessions. Keep this page open: disconnected leases expire after about 45 seconds. Sessions retain their original context and namespace.</p>
+        <div id="server-sessions"></div>
+        <div id="session-tabs" class="session-toolbar" role="tablist" aria-label="Monitored sessions"></div>
+        <section id="session-console" hidden>
+          <h3 id="session-title"></h3><p id="session-state" class="muted" role="status"></p>
+          <pre id="session-screen" class="terminal-screen" tabindex="0" role="textbox" aria-label="Interactive terminal; type or paste to send input" aria-multiline="true"></pre>
+          <p id="session-error" class="metric-error" role="alert"></p>
+          <form id="session-send" class="feature-controls"><label>Terminal input <textarea id="session-input" rows="2" maxlength="65536" placeholder="Paste or enter input"></textarea></label><button id="session-send-button" class="button secondary" data-sensitive>Send input + Enter</button></form>
+          <div class="session-toolbar">
+            <button id="session-scroll-up" class="button secondary">Older output (+100 lines)</button>
+            <button id="session-live" class="button secondary">Latest output</button>
+            <button id="session-interrupt" class="button secondary" data-sensitive>Interrupt (Ctrl+C)</button>
+            <label>Columns <input id="session-cols" type="number" min="80" max="240" value="100"></label>
+            <label>Rows <input id="session-rows" type="number" min="20" max="80" value="30"></label>
+            <button id="session-resize" class="button secondary" data-sensitive>Resize PTY</button>
+            <button id="session-close" class="button danger" data-sensitive>Close session…</button>
+            <button id="session-unmonitor" class="button secondary">Stop monitoring…</button>
+          </div>
+        </section>
+      </section>
+      <section id="commands-view" class="metric-card" hidden>
+        <h2>Actual command history</h2><p class="muted">Most recent 100 backend commands. Server-redacted, read-only history; no commands are executed by opening this view. Use Refresh for the latest entries.</p>
+        <div id="command-history"></div>
+      </section>
       <section id="argo-sources" class="notice" aria-label="Argo API discovery" hidden></section>
       <form id="events-controls" class="feature-controls" hidden>
         <label>Type <select id="events-type"><option value="">All</option><option>Normal</option><option>Warning</option></select></label>
@@ -146,7 +215,7 @@
   </dialog>
   <dialog id="utility-dialog" aria-labelledby="utility-title">
     <h2 id="utility-title">Create utility pod</h2>
-    <p>The web creates a bounded pod, not an interactive terminal. Use kubectl exec for a shell; the TUI can create and attach directly. Use a cluster-approved image. Runtime ends after one hour; delete the pod explicitly afterward.</p>
+    <p>Create a bounded utility pod without attaching. For an interactive shell use Terminal sessions → Utility. Use a cluster-approved image. Delete the pod explicitly afterward.</p>
     <label>Profile <select id="utility-preset"><option value="busybox">BusyBox</option><option value="netshoot">Netshoot</option></select></label>
     <p id="utility-description"></p>
     <label>Namespace <input id="utility-namespace" required maxlength="63"></label>
@@ -162,7 +231,7 @@
     <p>No cluster has been contacted. Choose a kubeconfig context to connect.</p>
     <input id="context-search" type="search" placeholder="Search contexts…" aria-label="Search kubeconfig contexts">
     <select id="initial-context" size="8" aria-label="Initial Kubernetes context"></select>
-    <div class="dialog-buttons"><button id="connect-context" class="button secondary" disabled>Connect to selected context</button></div>
+    <div class="dialog-buttons"><button id="local-tools" class="button secondary">Browse local repositories / bookmarks</button><button id="connect-context" class="button secondary" disabled>Connect to selected context</button></div>
   </dialog>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">
     <div class="dialog-eyebrow">CLUSTER CHANGE</div><h2 id="confirm-title"></h2><p id="confirm-explanation" class="multiline"></p>
@@ -179,5 +248,30 @@
     <div class="dialog-buttons"><button id="quota-add" class="button secondary">Add limit</button><button id="quota-cancel" class="button secondary">Cancel</button><button id="quota-review" class="button danger">Review changes</button></div>
   </dialog>
   <dialog id="text-dialog" aria-labelledby="text-title"><div class="text-dialog-heading"><h2 id="text-title"></h2><button id="close-text" class="button secondary" aria-label="Close dialog">Close · Esc</button></div><pre id="text-body" tabindex="0"></pre></dialog>
+  <dialog id="operation-dialog" aria-labelledby="operation-title">
+    <h2 id="operation-title"></h2><p id="operation-description" class="multiline"></p>
+    <form id="operation-form"><div id="operation-fields"></div><p id="operation-error" class="metric-error" role="alert"></p><div class="dialog-buttons"><button id="operation-cancel" type="button" class="button secondary">Cancel</button><button class="button secondary">Review operation</button></div></form>
+  </dialog>
+  <dialog id="session-dialog" aria-labelledby="session-dialog-title">
+    <h2 id="session-dialog-title">Start a managed terminal</h2><p id="session-target"></p>
+    <form id="session-form">
+      <label>Mode <select id="session-mode"><option value="local">Local shell</option><option value="editor">Selected repository file editor</option><option value="ssh">Selected node SSH</option><option value="ssh_address">Manual address SSH</option><option value="exec">Selected pod exec</option><option value="forward">Selected pod / service port-forward</option><option value="utility">Utility pod + shell</option></select></label>
+      <p id="editor-target" class="multiline" data-session-field="editor"></p>
+      <label data-session-field="ssh_address">SSH address <input id="ssh-address" maxlength="253" placeholder="192.0.2.10"></label>
+      <label data-session-field="ssh">Remote command (blank for shell) <input id="ssh-command" maxlength="4096"></label>
+      <label data-session-field="exec">Container <select id="exec-container"></select></label>
+      <label data-session-field="exec">Shell <select id="exec-shell"><option>/bin/sh</option><option>/bin/bash</option></select></label>
+      <label data-session-field="forward">Local port <input id="forward-local" type="number" min="1" max="65535" value="8080"></label>
+      <label data-session-field="forward">Remote port <input id="forward-remote" type="number" min="1" max="65535" value="80"></label>
+      <label data-session-field="utility">New utility pod name <input id="session-utility-name" maxlength="63" value="kube-commander-tools"></label>
+      <label data-session-field="utility">Preset <select id="session-utility-preset"><option value="busybox">BusyBox</option><option value="netshoot">Netshoot</option></select></label>
+      <p id="session-start-error" class="metric-error" role="alert"></p>
+      <div class="dialog-buttons"><button id="session-cancel" type="button" class="button secondary">Cancel</button><button class="button secondary" data-sensitive>Review session start</button></div>
+    </form>
+  </dialog>
+  <section id="split-workspaces" hidden aria-label="Independent cluster workspaces">
+    <div class="split-toolbar"><strong>Independent cluster workspaces</strong><span>Each pane has its own context, selection and sessions.</span><button id="split-close" class="button secondary">Return to single workspace…</button></div>
+    <div id="split-panes"></div>
+  </section>
 </body>
 </html>

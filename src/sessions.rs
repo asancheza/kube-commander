@@ -4,14 +4,16 @@ use serde_json::Value;
 
 use crate::{backend::Target, model::Resource};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     Utility { image: String },
     Exec { container: String, shell: String },
     Forward { local: u16, remote: u16 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     pub target: Target,
     pub resource_type: String,

@@ -1,6 +1,6 @@
 # Kube Commander architecture
 
-Kube Commander is a Rust application with a Ratatui TUI, a local Axum web interface, and read-only CLI commands. Both share Kubernetes models, queries, and operations. It is not a controller and does not install components in clusters.
+Kube Commander is a Rust application with a Ratatui TUI, a local Axum web interface, and noninteractive CLI commands. All three share Kubernetes models, queries, and guarded operations. CLI/web sensitive capabilities are opt-in. It is not a controller and does not install components in clusters.
 
 For an English code walkthrough, including example request flows and extension points, see [CODE_GUIDE.md](CODE_GUIDE.md).
 
@@ -17,7 +17,8 @@ For an English code walkthrough, including example request flows and extension p
 | `src/views.rs` | Validated local YAML column layouts and loaded-resource/metric cell extraction |
 | `src/preferences.rs` | Bounded, validated and atomically saved local UI preferences |
 | `src/events.rs`, `src/rbac.rs` | Dedicated event normalization/filtering and binding/role/grant tracing |
-| `src/commands.rs`, `src/info.rs` | Noninteractive read-only queries and metadata-only application information |
+| `src/commands.rs`, `src/info.rs` | Noninteractive queries, reviewed/confirmed actions, native sessions and metadata-only information |
+| `src/local.rs` | Root-confined web repository operations, bookmarks, command history and leased PTY sessions |
 | `src/diagnostics.rs` | Selected/redacted previews and private, no-overwrite local JSON export |
 | `src/benchmark.rs` | Actual TUI rendering, RSS, production pagination and cancellation with synthetic fixtures |
 | `src/cost.rs`, `src/utility.rs` | Sourced configured compute estimates and bounded utility-image presets |
@@ -43,8 +44,9 @@ For an English code walkthrough, including example request flows and extension p
 flowchart LR
     CLI[CLI / kubeconfig] --> TUI[Ratatui / App]
     CLI --> WEB[Axum / local web]
+    CLI -->|query and action subcommands| BACKEND[Shared backend]
     TUI --> WORKER[Dedicated worker]
-    WORKER --> BACKEND[Shared backend]
+    WORKER --> BACKEND
     WEB --> BACKEND
     BACKEND --> KUBECTL[kubectl / credential plugins]
     KUBECTL --> API[Kubernetes API]
@@ -68,11 +70,19 @@ Shift+T previews eleven per-view themes and supports confirmation or rollback wi
 
 `views.yaml` optionally configures resource and Metrics Server table columns, loaded before entering the terminal and copied into a new split App. Exact group/version/plural keys override short resource keys; `explorer` provides a generic fallback. Configured cells reuse loaded JSON or existing metric aggregates, with no worker requests. JSON Pointers can select scalar resource fields but cannot execute expressions. Unknown options, duplicate entries/headers, invalid pointers, and oversized configurations fail startup. Ctrl+R validates a new configuration before replacing the active TUI copy and preserves selection by UID. Web View settings uses the same parser, keeps the last valid server configuration, and stores columns/sorts/panel settings in browser storage. Configured sort order uses numeric-aware comparisons; metric CPU/RAM comparisons use unrounded values. Overview health cards navigate to their resource lists; node tables additionally expose configured cost estimates or N/A.
 
-The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo paths cannot create utility sessions. Web exposes separately confirmed utility-pod creation with server dry-run, not terminal attachment; it requires exact namespace/name confirmation and retains the loopback/Origin/token safeguards.
+The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo paths cannot create utility sessions. Web exposes both separately confirmed creation with server dry-run and attached managed sessions behind `--allow-sensitive`, retaining loopback/Origin/token safeguards.
 
 Dedicated Events reads reuse bounded pagination without the Overview's Warning-only selector, then normalize core/v1 or events.k8s.io/v1 observations. Filters do not issue extra requests. RBAC reads four source lists with explicit partial-source warnings, derives grant traces from bindings/role rules and aggregation selectors, and does not impersonate subjects or claim full authorizer/admission decisions.
 
 CLI queries dispatch directly to the shared backend; live queries require an explicit context. Metadata and synthetic benchmarks are dispatched before cluster backend setup. Diagnostic callers select whitelisted sources, show the redacted preview and require explicit local export confirmation; private filesystem exports refuse overwrite. Arbitrary prose remains a documented redaction limitation. Benchmarks exercise the production runner/pagination/cancellation with owned local fixtures and measure real TestBackend rendering at 150x45; results do not predict actual API/network/authentication costs.
+
+CLI mutations preview their intent unless both the sensitive gate and exact confirmation are present. Repository and local bookmark commands do not require a cluster context. Terminal commands use the existing PTY, SSH planning and kubeconfig-overlay code rather than shell-interpolated command construction.
+
+The web command API deserializes validated discovery, Network, relationships, permissions and workload-change requests. A separate authenticated `/api/local` adapter constructs repository browsers only under the configured root and owns at most eight managed PTYs. Existing Kubernetes writes also require startup opt-in. Sessions have per-ID 45-second heartbeat leases, with a weak-reference cleanup worker; dropping the server releases its sessions. PTY polling/input bypasses the Kubernetes semaphore. Input/output remain bounded, VT100 screen cells preserve colors, and closure reuses owned-process cleanup. This is local-user access, not multiuser authorization.
+
+VT100 0.16 fixes scrollback offsets beyond the visible screen height. Ratatui 0.30 provides compatible Unicode-width dependencies; terminal rendering uses the maintained borrowed-cell and mutable-screen APIs.
+
+Web split panes load the same application in same-origin frames with independent page state. CSP permits only same-origin ancestors and assets; other origins remain denied. Inventories are still complete JSON responses, not incremental TUI streams. The web's light/dark palette and CLI's noninteractive output are interface-appropriate differences, not identical TUI rendering.
 
 ## Cluster connection and identity
 
@@ -88,7 +98,7 @@ The main thread handles keys, polls results without blocking, and redraws approx
 
 `main::Panes` optionally owns two independent Apps/workers. F12 toggles the left/right split, and F11 routes subsequent input to the other App. The right App inherits the initial context/namespace but starts in Pods; later navigation is independent. Rendering and modal bounds are restricted to each pane, and PTY sizing uses that pane's dimensions. A hidden right App remains polled to drain results/terminal output, but does not auto-refresh. Its state survives toggling. Exit is guarded against mutations in either App.
 
-Repositories use a TUI-only, non-deserializable request and the worker's bounded subprocess runner, with an explicit working directory and noninteractive Git/gh prompts. File access rejects traversal, `.git`, symlinks, binary/oversized previews, and overwrites on creation. Parent navigation changes the browsing root explicitly rather than permitting relative traversal inside file operations. Each mutation requires a validated form and `RUN`; there are no implicit publishing steps. External editing leaves raw/alternate-screen mode and restores it afterward; absent EDITOR selects Vim with filetype plugins/indentation, syntax, and basic navigation/status options enabled, without writing user configuration. Explicit EDITOR arguments are preserved.
+Repositories use an internal, non-deserializable backend request and the bounded subprocess runner, with an explicit working directory and noninteractive Git/gh prompts. File access rejects traversal, `.git`, symlinks, binary/oversized previews, and overwrites on creation. Parent navigation changes the browsing root explicitly rather than permitting relative traversal inside file operations. Each mutation requires a validated form and `RUN`; there are no implicit publishing steps. External editing leaves raw/alternate-screen mode and restores it afterward; absent EDITOR selects Vim with filetype plugins/indentation, syntax, and basic navigation/status options enabled, without writing user configuration. Explicit EDITOR arguments are preserved.
 
 Communication is split across:
 
@@ -235,7 +245,7 @@ TLS is verified, and redirects are not followed. The Prometheus token is read fr
 
 ## Local web interface
 
-Axum serves the `web/` assets embedded in the binary. The browser sends requests to `/api/command`; blocking work runs outside the async runtime through `spawn_blocking`. A semaphore admits only one backend operation at a time; a second request receives a busy error.
+Axum serves the `web/` assets embedded in the binary. The browser sends requests to `/api/command`; blocking work runs outside the async runtime through `spawn_blocking`. A semaphore admits only one backend operation at a time. Up to eight read requests can wait for 30 seconds, supporting concurrent split-pane bootstraps without parallel backend execution. Full queues and expired waits produce explicit busy errors. Sensitive operations never queue or retry and fail immediately if another operation holds the gate.
 
 The web API returns each command's complete response. **The per-panel incremental loading and `Esc` read cancellation described above are TUI-only**; the web interface does not currently expose an SSE/WebSocket stream of those snapshots.
 
@@ -249,7 +259,7 @@ An operation requires typing the resource's exact identity. The context is pinne
 
 Drain respects PodDisruptionBudgets and does not use `--force`, `--delete-emptydir-data`, or `--disable-eviction`. A failure may leave the node cordoned after evicting some of its pods. There is no automatic rollback. Rollout restart confirms that Kubernetes accepted the request, not that the rollout has finished.
 
-Quota updates validate a bounded map of nonnegative quantity strings, re-read the object in its actual namespace, verify UID, and reject concurrent changes to the original spec. A fresh resourceVersion and UID are tested atomically in the JSON Patch that changes only `spec.hard`; server dry-run precedes the real patch, with no force/retry fallback. Status-only changes before the fresh read do not invalidate the editor snapshot. Usage, scopes, and scope selectors are preserved. Both frontends require the exact namespace/name confirmation.
+Quota updates validate a bounded map of nonnegative quantity strings, re-read the object in its actual namespace, verify UID, and reject concurrent changes to the original spec. A fresh resourceVersion and UID are tested atomically in the JSON Patch that changes only `spec.hard`; server dry-run precedes the real patch, with no force/retry fallback. Status-only changes before the fresh read do not invalidate the editor snapshot. Usage, scopes, and scope selectors are preserved. All three interfaces require the exact namespace/name confirmation.
 
 The application uses existing permissions: it does not grant RBAC permissions or elevate privileges. Utility-pod creation has a separate RUN/Ctrl+S-confirmed session workflow with resource/runtime bounds; unlike existing-resource actions, its preflight does not read a Pod that has not been created yet. Argo mutation actions are not implemented. SSH bastions are configured explicitly as described above.
 

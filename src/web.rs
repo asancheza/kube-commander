@@ -1,6 +1,7 @@
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 use axum::{
@@ -13,12 +14,16 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::backend::{self, Backend, Request, Response};
 use crate::prometheus;
 
 pub struct Options {
+    pub allow_sensitive: bool,
+    pub repos_dir: PathBuf,
+    pub ssh: crate::ssh::Config,
+    pub links: crate::links::Config,
     pub views: crate::views::Config,
     pub views_path: Option<PathBuf>,
     pub costs: crate::cost::Config,
@@ -36,6 +41,9 @@ struct WebState {
     options: Options,
     token: String,
     gate: Arc<Semaphore>,
+    read_queue: Arc<Semaphore>,
+    sessions: Arc<std::sync::Mutex<crate::local::Sessions>>,
+    log: crate::command_log::Log,
 }
 
 fn router(options: Options) -> Router {
@@ -46,6 +54,9 @@ fn router(options: Options) -> Router {
         options,
         token,
         gate: Arc::new(Semaphore::new(1)),
+        read_queue: Arc::new(Semaphore::new(8)),
+        sessions: crate::local::Sessions::shared(),
+        log: crate::command_log::Log::default(),
     });
     Router::new()
         .route("/", get(index))
@@ -54,6 +65,7 @@ fn router(options: Options) -> Router {
         .route("/InterVariable.woff2", get(font))
         .route("/Inter-LICENSE.txt", get(font_license))
         .route("/api/command", post(command))
+        .route("/api/local", post(local_command))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -73,6 +85,15 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
         }
     );
     println!("Ctrl+C to stop. Let any in-flight mutation finish before closing.");
+    if options.allow_sensitive {
+        println!(
+            "SENSITIVE OPERATIONS ENABLED · local shells, Git and Kubernetes writes use your permissions."
+        );
+    } else {
+        println!(
+            "READ-ONLY · restart with --allow-sensitive to enable confirmed writes and terminal sessions."
+        );
+    }
     axum::serve(listener, router(options))
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
@@ -99,12 +120,12 @@ async fn guard(
     for (name, value) in [
         ("cache-control", "no-store"),
         ("x-content-type-options", "nosniff"),
-        ("x-frame-options", "DENY"),
+        ("x-frame-options", "SAMEORIGIN"),
         ("referrer-policy", "no-referrer"),
         ("cross-origin-resource-policy", "same-origin"),
         (
             "content-security-policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
         ),
     ] {
         response
@@ -162,26 +183,24 @@ async fn font_license() -> impl IntoResponse {
 struct Envelope {
     request: Request,
     confirmation: Option<String>,
+    #[serde(default)]
+    review: bool,
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
     (status, Json(json!({"error":message.into()}))).into_response()
 }
 
-async fn command(
-    State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
-    Json(mut envelope): Json<Envelope>,
-) -> HttpResponse {
+fn authentication_error(state: &WebState, headers: &HeaderMap) -> Option<HttpResponse> {
     if headers
         .get("x-kube-token")
         .and_then(|value| value.to_str().ok())
         != Some(&state.token)
     {
-        return error(
+        return Some(error(
             StatusCode::FORBIDDEN,
             "Missing or invalid local session token. Reload the page.",
-        );
+        ));
     }
     if let Some(origin) = headers.get("origin") {
         let expected = [
@@ -192,11 +211,143 @@ async fn command(
             .to_str()
             .is_ok_and(|origin| expected.iter().any(|value| value == origin))
         {
-            return error(
+            return Some(error(
                 StatusCode::FORBIDDEN,
                 "Cross-origin requests are not allowed",
-            );
+            ));
         }
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct LocalEnvelope {
+    request: crate::local::Request,
+    confirmation: Option<String>,
+}
+
+async fn acquire_backend(
+    state: &WebState,
+    sensitive: bool,
+) -> Result<OwnedSemaphorePermit, HttpResponse> {
+    if sensitive {
+        return state.gate.clone().try_acquire_owned().map_err(|_| {
+            error(
+                StatusCode::CONFLICT,
+                "Another request is running; wait for it to finish",
+            )
+        });
+    }
+    let _queued = state.read_queue.clone().try_acquire_owned().map_err(|_| {
+        error(
+            StatusCode::CONFLICT,
+            "The read queue is full; wait for pending requests to finish",
+        )
+    })?;
+    match tokio::time::timeout(Duration::from_secs(30), state.gate.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The backend request gate is closed",
+        )),
+        Err(_) => Err(error(
+            StatusCode::CONFLICT,
+            "Timed out waiting for the backend; refresh after pending requests finish",
+        )),
+    }
+}
+
+async fn local_command(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(envelope): Json<LocalEnvelope>,
+) -> HttpResponse {
+    if let Some(error) = authentication_error(&state, &headers) {
+        return error;
+    }
+    if envelope.request.sensitive() && (state.options.demo || !state.options.allow_sensitive) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Sensitive local operations require --allow-sensitive and are disabled in demo mode",
+        );
+    }
+    let permit = if envelope.request.exclusive() {
+        let permit = match acquire_backend(&state, envelope.request.sensitive()).await {
+            Ok(permit) => permit,
+            Err(response) => return response,
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let options = crate::local::Options {
+        root: state.options.repos_dir.clone(),
+        links: state.options.links.clone(),
+        ssh: state.options.ssh.clone(),
+        kubeconfig: state.options.kubeconfig.clone(),
+        allow_sensitive: state.options.allow_sensitive,
+        demo: state.options.demo,
+        log: state.log.clone(),
+    };
+    let sessions = state.sessions.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let backend = Backend::new(options.kubeconfig.clone(), Arc::new(AtomicBool::new(false)))
+            .with_command_log(options.log.clone());
+        crate::local::execute(
+            &backend,
+            &options,
+            envelope.request,
+            envelope.confirmation.as_deref(),
+            &sessions,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(failure)) => error(StatusCode::BAD_REQUEST, format!("{failure:#}")),
+        Err(failure) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Local worker failed: {failure}"),
+        ),
+    }
+}
+
+async fn command(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(mut envelope): Json<Envelope>,
+) -> HttpResponse {
+    if let Some(error) = authentication_error(&state, &headers) {
+        return error;
+    }
+    if envelope.review {
+        if let Request::Change {
+            target,
+            resource,
+            change,
+        } = &envelope.request
+        {
+            return match crate::operations::review(target, resource, change) {
+                Ok(text) => {
+                    Json(json!({"type":"report","title":"Review workload change","text":text}))
+                        .into_response()
+                }
+                Err(failure) => error(StatusCode::BAD_REQUEST, format!("{failure:#}")),
+            };
+        }
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Review is supported for workload changes only",
+        );
+    }
+    if let Request::Change { resource, .. } = &envelope.request
+        && envelope.confirmation.as_deref() != Some(&resource.identity())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Confirm the exact resource identity",
+        );
     }
     if let Request::Bootstrap { preferred } = &mut envelope.request
         && preferred.is_none()
@@ -310,15 +461,32 @@ async fn command(
             return error(StatusCode::FORBIDDEN, "Mutations are disabled in demo mode");
         }
     }
-    let Ok(permit) = state.gate.clone().try_acquire_owned() else {
-        return error(
-            StatusCode::CONFLICT,
-            "Another Kubernetes request is running. Wait for it to finish.",
-        );
+    let sensitive = matches!(
+        &envelope.request,
+        Request::Mutate { .. }
+            | Request::UpdateQuota { .. }
+            | Request::Change { .. }
+            | Request::UtilityPod { .. }
+    );
+    if sensitive {
+        if state.options.demo {
+            return error(StatusCode::FORBIDDEN, "Mutations are disabled in demo mode");
+        }
+        if !state.options.allow_sensitive {
+            return error(
+                StatusCode::FORBIDDEN,
+                "Sensitive operations are disabled; restart with --allow-sensitive to opt in",
+            );
+        }
+    }
+    let permit = match acquire_backend(&state, sensitive).await {
+        Ok(permit) => permit,
+        Err(response) => return response,
     };
     let demo = state.options.demo;
     let kubeconfig = state.options.kubeconfig.clone();
     let prometheus = state.options.prometheus.clone();
+    let log = state.log.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if demo {
@@ -326,6 +494,7 @@ async fn command(
         } else {
             Backend::new(kubeconfig, Arc::new(AtomicBool::new(false)))
                 .with_prometheus(prometheus)
+                .with_command_log(log)
                 .execute(envelope.request)
         }
     })
@@ -348,13 +517,25 @@ async fn command(
                 Response::SshNode(_)
                 | Response::RepoRows(..)
                 | Response::RepoEditor(_)
-                | Response::Network(_)
-                | Response::DiscoveredTypes { .. }
                 | Response::LocalShell(_)
-                | Response::Session(_)
-                | Response::Report { .. }
-                | Response::Relations { .. } => {
-                    return error(StatusCode::BAD_REQUEST, "Requested feature is TUI-only");
+                | Response::Session(_) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Use the managed local-operation API for this feature",
+                    );
+                }
+                Response::Network(inventory) => json!({"type":"network","rows":inventory.rows,
+                    "sources":inventory.report,"partial":inventory.partial,"inventory":inventory}),
+                Response::DiscoveredTypes {
+                    context,
+                    types,
+                    error,
+                } => json!({"type":"types","context":context,"types":types,"error":error}),
+                Response::Report { title, body } => {
+                    json!({"type":"report","title":title,"text":body})
+                }
+                Response::Relations { context, uid, body } => {
+                    json!({"type":"relations","context":context,"uid":uid,"text":body})
                 }
                 Response::Bootstrap { contexts, current } => {
                     let Ok(views) = state.views.lock() else {
@@ -363,6 +544,8 @@ async fn command(
                     json!({"type":"bootstrap", "contexts":contexts, "current":current,
                         "namespace":state.options.namespace, "demo":state.options.demo,
                         "refresh_seconds":state.options.refresh_seconds,"views":*views,
+                        "allow_sensitive":state.options.allow_sensitive,
+                        "repos_root":state.options.repos_dir,
                         "presets":[{"name":"busybox","image":crate::utility::Preset::Busybox.image(),"description":crate::utility::Preset::Busybox.description()},
                             {"name":"netshoot","image":crate::utility::Preset::Netshoot.image(),"description":crate::utility::Preset::Netshoot.description()}]})
                 }
@@ -426,6 +609,10 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            allow_sensitive: false,
+            repos_dir: PathBuf::from("."),
+            ssh: crate::ssh::Config::default(),
+            links: crate::links::Config::default(),
             views: crate::views::Config::default(),
             views_path: None,
             costs: crate::cost::Config::default(),
@@ -472,9 +659,19 @@ mod tests {
         body: Value,
         origin: Option<&str>,
     ) -> HttpResponse {
+        post_at(app, "/api/command", token, body, origin).await
+    }
+
+    async fn post_at(
+        app: Router,
+        path: &str,
+        token: &str,
+        body: Value,
+        origin: Option<&str>,
+    ) -> HttpResponse {
         let mut request = TestRequest::builder()
             .method("POST")
-            .uri("/api/command")
+            .uri(path)
             .header("host", "127.0.0.1:7878")
             .header("content-type", "application/json")
             .header("x-kube-token", token);
@@ -484,6 +681,190 @@ mod tests {
         app.oneshot(request.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_reports_and_discovery_are_available_without_sensitive_opt_in() {
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let target = json!({"context":"demo-europe","namespace":"default"});
+        for (request, expected) in [
+            (json!({"op":"network","target":target}), "network"),
+            (json!({"op":"discover_types","target":target}), "types"),
+            (json!({"op":"permissions","target":target}), "report"),
+            (
+                json!({"op":"custom","target":target,"resource_type":{
+                    "group":"batch","version":"v1","plural":"jobs","kind":"Job","namespaced":true
+                }}),
+                "rows",
+            ),
+        ] {
+            let response =
+                post_request(app.clone(), &token, json!({"request":request}), None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["type"], expected);
+        }
+        let response = post_request(
+            app,
+            &token,
+            json!({"request":{
+            "op":"custom","target":target,"resource_type":{
+                "group":"","version":"v1","plural":"secrets","kind":"Secret","namespaced":true
+            }}}),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn local_api_enforces_token_origin_opt_in_and_demo_before_spawning() {
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let start = json!({"request":{"op":"session_start","target":{
+            "context":"fixture","namespace":"default"},"session":{"mode":"local"},"cols":80,"rows":24},
+            "confirmation":"RUN"});
+        for (credential, origin, expected) in [
+            ("invalid", None, StatusCode::FORBIDDEN),
+            (
+                token.as_str(),
+                Some("https://other.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (token.as_str(), None, StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                post_at(app.clone(), "/api/local", credential, start.clone(), origin)
+                    .await
+                    .status(),
+                expected
+            );
+        }
+        let response = post_at(
+            app.clone(),
+            "/api/local",
+            &token,
+            json!({"request":{"op":"session_list"}}),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap())
+                .unwrap();
+        assert!(value["sessions"].as_array().unwrap().is_empty());
+        let mut live = options();
+        live.demo = false;
+        let app = router(live);
+        let token = super::tests::token(app.clone()).await;
+        assert_eq!(
+            post_at(app, "/api/local", &token, start, None)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    fn gate_state() -> Arc<WebState> {
+        let bytes: [u8; 32] = rand::random();
+        Arc::new(WebState {
+            views: std::sync::Mutex::new(crate::views::Config::default()),
+            options: options(),
+            token: format!("{bytes:x?}"),
+            gate: Arc::new(Semaphore::new(1)),
+            read_queue: Arc::new(Semaphore::new(8)),
+            sessions: crate::local::Sessions::shared(),
+            log: crate::command_log::Log::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn read_requests_wait_without_queueing_sensitive_operations() {
+        let state = gate_state();
+        let busy = state.gate.clone().acquire_owned().await.unwrap();
+        let queued_state = state.clone();
+        let read = tokio::spawn(async move { acquire_backend(&queued_state, false).await });
+        tokio::task::yield_now().await;
+        assert!(!read.is_finished());
+        assert_eq!(
+            acquire_backend(&state, true).await.unwrap_err().status(),
+            StatusCode::CONFLICT
+        );
+        drop(busy);
+        let permit = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.gate.available_permits(), 0);
+        drop(permit);
+        assert_eq!(state.gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_queue_rejects_excess_pending_requests() {
+        let state = gate_state();
+        let _busy = state.gate.clone().acquire_owned().await.unwrap();
+        let _queued = state
+            .read_queue
+            .clone()
+            .acquire_many_owned(8)
+            .await
+            .unwrap();
+        assert_eq!(
+            acquire_backend(&state, false).await.unwrap_err().status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn local_polling_does_not_wait_for_the_cluster_request_gate() {
+        let state = gate_state();
+        let _busy = state.gate.clone().acquire_owned().await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kube-token", HeaderValue::from_str(&state.token).unwrap());
+        let response = local_command(
+            State(state),
+            headers,
+            Json(LocalEnvelope {
+                request: crate::local::Request::SessionList,
+                confirmation: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn workload_preview_is_read_only_but_execution_requires_opt_in() {
+        let resource =
+            crate::model::demo_resources(crate::model::Kind::Deployments, Some("default"))
+                .remove(0);
+        let target = json!({"context":"fixture","namespace":resource.namespace});
+        let body = json!({"request":{"op":"change","target":target,"resource":resource,
+            "change":{"action":"scale","replicas":0}},"review":true});
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let response = post_request(app, &token, body.clone(), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap())
+                .unwrap();
+        assert!(value["text"].as_str().unwrap().contains("Scaling down"));
+        let mut live = options();
+        live.demo = false;
+        let app = router(live);
+        let token = super::tests::token(app.clone()).await;
+        let mut body = body;
+        body["review"] = json!(false);
+        body["confirmation"] = json!(resource.identity());
+        assert_eq!(
+            post_request(app, &token, body, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

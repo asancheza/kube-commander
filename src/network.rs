@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{backend::Target, custom::Type, model::Resource};
 
+#[derive(serde::Serialize)]
 pub struct Inventory {
     pub rows: Vec<Resource>,
     pub report: String,

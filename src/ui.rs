@@ -830,7 +830,7 @@ fn draw_terminal_screen(frame: &mut Frame, screen: &vt100::Screen, area: Rect, f
             }
             let contents = cell.contents();
             frame.buffer_mut()[(area.x + col, area.y + row)]
-                .set_symbol(if contents.is_empty() { " " } else { &contents })
+                .set_symbol(if contents.is_empty() { " " } else { contents })
                 .set_style(style);
         }
     }

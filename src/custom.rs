@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use crate::model::Resource;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Type {
     pub group: String,
     pub version: String,
@@ -56,6 +57,9 @@ impl Type {
                 kind: fields[scope + 1].into(),
                 namespaced: fields[scope] == "true",
             };
+            if ty.group.is_empty() && ty.plural == "secrets" {
+                continue;
+            }
             ty.validate()?;
             let tail = fields[scope + 2..].join(" ");
             let verbs = if let Some(tail) = tail.strip_prefix('[') {
@@ -89,6 +93,10 @@ impl Type {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !(self.group.is_empty() && self.plural == "secrets"),
+            "Core Secrets are excluded from the resource explorer"
+        );
         ensure!(
             self.group.is_empty()
                 || (self.group.len() <= 253 && self.group.split('.').all(dns_label)),
@@ -483,6 +491,15 @@ mod tests {
 
     #[test]
     fn api_discovery_resolves_plural_scope_and_served_version_without_crd_definitions() {
+        let safe = Type::discovered(
+            "pods po v1 true Pod get,list,watch\nsecrets v1 true Secret get,list,watch\n",
+        )
+        .unwrap();
+        assert_eq!(safe.len(), 1);
+        assert_eq!(safe[0].plural, "pods");
+        let mut forbidden = safe[0].clone();
+        forbidden.plural = "secrets".into();
+        assert!(forbidden.validate().is_err());
         let types = Type::discovered("nodepools np karpenter.sh/v1beta1 false NodePool delete,get,list,watch all\npods po v1 true Pod get,list,watch\nwidgets example.org/v1 true Widget get,list\n").unwrap();
         let pool = types.iter().find(|ty| ty.kind == "NodePool").unwrap();
         assert_eq!(pool.api(), "/apis/karpenter.sh/v1beta1");

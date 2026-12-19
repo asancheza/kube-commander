@@ -41,6 +41,7 @@ const token = document.querySelector('meta[name="kube-token"]').content;
 const kinds = ["nodes", "pods", "deployments", "namespaces", "resourcequotas"];
 const titles = { overview:"Overview", metrics:"Metrics", nodes: "Nodes", pods: "Pods", deployments: "Deployments", namespaces: "Namespaces", resourcequotas:"Resource quotas", argo:"Argo" };
 titles.events="Events";titles.rbac="RBAC explorer";
+Object.assign(titles,{explorer:"API explorer",network:"Network",repos:"Repositories",bookmarks:"Bookmarks",sessions:"Terminal sessions",commands:"Command history"});
 const descriptions = {
   events:"Normal and Warning events: namespace, resource, reason and time filters.",
   rbac:"Trace subjects through bindings, roles and effective RBAC grants.",
@@ -52,6 +53,12 @@ const descriptions = {
   namespaces: "Find the right space for your workloads.",
   resourcequotas: "Namespace budgets: hard limits, consumption and guarded editing.",
   argo: "Argo CD Applications and ApplicationSets, plus Argo Workflows. Read-only, discovered in the selected context.",
+  explorer:"Discover built-in and custom APIs, then load their real resource inventories.",
+  network:"Services, endpoints, ingress, routes, gateways and policy evidence.",
+  repos:"Browse local repositories and review explicit Git operations.",
+  bookmarks:"Personal browser links and configured global / context bookmarks.",
+  sessions:"Explicitly managed local, SSH, exec, port-forward and utility sessions.",
+  commands:"Read-only history of actual redacted backend commands.",
 };
 const actionInfo = {
   cordon: ["Cordon node", "Prevents new pods from being scheduled on this node."],
@@ -71,6 +78,9 @@ const state = {
   contexts:[],
   quotaRow:null,
   argoSources:[], argoPartial:false, argoTarget:null,
+  allowSensitive:false, localReady:false, reposRoot:"", repo:null, directory:"",
+  types:[], customType:null, discoveryContext:null, network:null,
+  sessions:new Map(), activeSession:null, sessionStarting:null, split:false,
 };
 
 const identity = (r) => r.namespace ? `${r.namespace}/${r.name}` : r.name;
@@ -81,7 +91,8 @@ const resourceRef = (r) => ({ name: r.name, namespace: r.namespace, uid: r.uid, 
 
 function visible() {
   const query = $("filter").value.toLowerCase();
-  const rows=state.rows.filter((row) => `${identity(row)} ${row.status} ${row.summary}`.toLowerCase().includes(query));
+  const rows=state.rows.filter((row) => `${identity(row)} ${row.status} ${row.summary} ${row.raw?.kind||""}`.toLowerCase().includes(query) &&
+    (state.kind!=="network" || !$("network-type").value || row.raw?.kind===$("network-type").value));
   const config=configuredView();
   const sort=state.sorts[state.kind] || config?.sort;
   if (sort) {
@@ -128,9 +139,12 @@ function saveUiPreferences() {
 function configuredView() {
   const qualified={nodes:"v1/nodes",pods:"v1/pods",deployments:"apps/v1/deployments",
     namespaces:"v1/namespaces",resourcequotas:"v1/resourcequotas"};
-  return state.viewConfig?.views?.[qualified[state.kind]] || state.viewConfig?.views?.[state.kind];
+  const ty=state.kind==="explorer"?state.customType:null;
+  const customKey=ty?`${ty.group?`${ty.group}/`:""}${ty.version}/${ty.plural}`:null;
+  return state.viewConfig?.views?.[customKey] || state.viewConfig?.views?.[qualified[state.kind]] || state.viewConfig?.views?.[state.kind];
 }
-function currentColumns() {return configuredView()?.columns || ["IDENTITY","STATUS","SUMMARY"];}
+function currentColumns() {return configuredView()?.columns || (["explorer","network"].includes(state.kind)?
+  ["TYPE","IDENTITY","STATUS","SUMMARY"]:["IDENTITY","STATUS","SUMMARY"]);}
 function columnHeader(column) {return typeof column==="string"?(column==="IDENTITY"?"NAME / NAMESPACE":column.replaceAll("_"," ")):column.name;}
 function usageHeader(column) {return column==="CPU"?"CPU cores":column==="MEMORY"?"RAM MiB":columnHeader(column);}
 function usageValue(column,row,namespaceGroup) {
@@ -194,16 +208,19 @@ function setBusy(value, message) {
     control.disabled = value;
   }
   if (!value) {
-    for (const button of document.querySelectorAll("[data-action]")) button.disabled = state.demo;
+    for (const button of document.querySelectorAll("[data-action], [data-sensitive]")) button.disabled = !sensitiveEnabled();
+    if (state.kind==="repos") renderRepoControls();
+    $("type-open").disabled=!$("resource-type").value;
+    renderSessionControls();
   }
   if (message) $("status").textContent = message;
 }
 
-async function api(request, confirmation = null) {
-  const response = await fetch("/api/command", {
+async function api(request, confirmation = null, endpoint = "/api/command", review = false) {
+  const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Kube-Token": token },
-    body: JSON.stringify({ request, confirmation }),
+    body: JSON.stringify({ request, confirmation, ...(review?{review:true}:{}) }),
   });
   const text = await response.text();
   let data;
@@ -249,11 +266,17 @@ function render() {
   $("events-controls").hidden=state.kind!=="events";
   $("rbac-controls").hidden=state.kind!=="rbac";
   $("utility-open").hidden=state.kind!=="pods";
+  for (const kind of ["explorer","network","repos"]) $(`${kind}-controls`).hidden=state.kind!==kind;
+  for (const kind of ["bookmarks","sessions","commands"]) $(`${kind}-view`).hidden=state.kind!==kind;
+  $("sensitive-note").textContent=sensitiveEnabled()?
+    "Sensitive operations explicitly enabled. Kubernetes writes need exact resource identity; Git / terminal starts need RUN.":
+    "Sensitive operations disabled. Start the server with --allow-sensitive to enable Kubernetes writes, Git, SSH and terminals. Offline demo never permits them.";
   document.body.classList.toggle("hide-inspector",state.inspectorHidden);
   document.documentElement.style.setProperty("--inspector-width",`${state.inspectorWidth}%`);
   const filtered = visible();
   if (!filtered.some((r) => r.uid === state.selected)) state.selected = filtered[0]?.uid ?? null;
-  $("page-title").replaceChildren(document.createTextNode(titles[state.kind]));
+  const title=state.kind==="explorer" && state.customType?typeLabel(state.customType):titles[state.kind];
+  $("page-title").replaceChildren(document.createTextNode(title));
   const dot = document.createElement("span");
   dot.className = "title-dot";
   dot.textContent = ".";
@@ -273,8 +296,9 @@ function render() {
     argo.append(element("p","muted","Application sync/health, ApplicationSet controller conditions, and Workflow phase are distinct. Filter by Application, ApplicationSet, Workflow, OutOfSync, or Failed."));
   }
   const telemetry = ["overview","metrics"].includes(state.kind);
-  $("resource-stats").hidden = telemetry;
-  $("resource-explorer").hidden = telemetry;
+  const localPanel=["bookmarks","sessions","commands"].includes(state.kind);
+  $("resource-stats").hidden = telemetry || localPanel;
+  $("resource-explorer").hidden = telemetry || localPanel;
   $("telemetry").hidden = !telemetry;
   $("overview-view").hidden = state.kind!=="overview";
   $("metrics-view").hidden = state.kind!=="metrics";
@@ -283,12 +307,15 @@ function render() {
     button.setAttribute("aria-current", button.dataset.kind === state.kind ? "page" : "false");
   });
   if (telemetry) { renderTelemetry(); return; }
+  if (localPanel) {if (state.kind==="sessions") renderSessions(); return;}
+  if (state.kind==="repos") renderRepoControls();
+  if (state.kind==="network") renderNetworkEvidence();
   $("stat-total").textContent = state.rows.length;
   $("stat-healthy").textContent = state.rows.filter(healthy).length;
   $("stat-attention").textContent = state.rows.filter((r) => !healthy(r)).length;
   $("stat-scope").textContent = state.namespace || "All namespaces";
   $("resource-count").textContent = filtered.length;
-  $("shown-count").textContent = `${filtered.length} of ${state.rows.length} returned resources${state.kind==="argo" && state.argoPartial?" · PARTIAL":""}`;
+  $("shown-count").textContent = `${filtered.length} of ${state.rows.length} returned resources${(state.kind==="argo" && state.argoPartial)||(state.kind==="network" && state.network?.partial)?" · PARTIAL":""}`;
   $("rows").replaceChildren();
   const columns=currentColumns();
   const header=document.createElement("tr");
@@ -360,11 +387,13 @@ function renderInspector() {
     const button = document.createElement("button");
     button.textContent = actionInfo[action][0];
     button.dataset.action = action;
-    button.disabled = state.demo || state.busy;
+    button.disabled = !sensitiveEnabled() || state.busy;
+    button.title=sensitiveEnabled()?"":"Requires server --allow-sensitive; unavailable in demo.";
     if (action === "drain" || action === "restart") button.className = "risky";
     button.addEventListener("click", () => confirmAction(action));
     $("actions").append(button);
   }
+  renderParityActions(row);
   if (state.kind === "pods" || state.kind === "namespaces") {
     const button = document.createElement("button");
     button.textContent = state.kind === "pods" ? "View logs ↗" : "Use namespace ↵";
@@ -374,7 +403,7 @@ function renderInspector() {
   }
   if (state.kind === "resourcequotas") {
     const button=element("button","","Edit quota limits");
-    button.disabled=state.busy;
+    button.disabled=state.busy || !sensitiveEnabled();
     button.addEventListener("click",editQuota);
     $("actions").append(button);
   }
@@ -625,7 +654,30 @@ function historyChart(series, range) {
 }
 
 async function fetchRows() {
-  if (state.kind==="overview") {
+  if (state.kind==="commands") {
+    const data=await localApi({op:"command_log"});
+    if (data.type!=="commands") throw new Error("Unexpected command history response");
+    $("command-history").replaceChildren(metricTable(["TIME","COMMAND (REDACTED)","STATE","DURATION"],
+      data.commands.map(entry=>[entry.time,entry.command,entry.state,entry.duration_ms==null?"—":`${entry.duration_ms} ms`])));
+  } else if (state.kind==="bookmarks") {
+    await loadBookmarks();
+  } else if (state.kind==="sessions") {
+    renderSessions();
+  } else if (state.kind==="repos") {
+    await browseRepos();
+  } else if (state.kind==="explorer") {
+    if (state.discoveryContext!==state.context || !state.types.length) await discoverTypes();
+    if (state.customType) {
+      const data=await api({op:"custom",target:target(),resource_type:state.customType});
+      if (data.type!=="rows") throw new Error("Unexpected custom resource response");
+      state.rows=data.rows;
+      if (data.views) state.viewConfig=data.views;
+    }
+  } else if (state.kind==="network") {
+    const data=await api({op:"network",target:target()});
+    if (data.type!=="network") throw new Error("Unexpected network inventory response");
+    state.network=data;state.rows=data.rows;
+  } else if (state.kind==="overview") {
     const data=await api({op:"overview",target:target()});
     state.overview=data.overview;
   } else if (state.kind==="metrics") {
@@ -649,22 +701,31 @@ async function fetchRows() {
   }
   state.refreshed = Date.now();
   render();
-  $("status").textContent = state.demo ? "Offline demo · no cluster contacted" : state.kind==="argo" && state.argoPartial ? "Argo PARTIAL · some resource types unavailable; see API discovery details" : `Connected to ${state.context}`;
+  $("status").textContent = state.demo ? "Offline demo · no cluster contacted" : state.kind==="network" && state.network?.partial?
+    "Network PARTIAL · see source evidence":state.kind==="argo" && state.argoPartial ? "Argo PARTIAL · some resource types unavailable; see API discovery details" : `Connected to ${state.context}`;
   $("updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
 }
 
 async function refresh() {
   await perform("Refreshing resources…", async () => {
     notice("");
-    if (!state.ready) { await bootstrap(); } else { await fetchRows(); }
+    if (!state.ready && !["repos","bookmarks","sessions","commands"].includes(state.kind)) { await bootstrap(); }
+    else {
+      if (!state.localReady) await loadLocalBootstrap();
+      await fetchRows();
+    }
   });
 }
 
 async function switchKind(kind) {
-  if (state.busy || state.kind === kind || !state.ready) return;
+  if (state.busy || state.kind === kind) return;
+  if (!state.ready && !["repos","bookmarks","sessions","commands"].includes(kind)) {
+    notice("Choose / reconnect a cluster first. Local repositories and bookmarks do not require a cluster.",true);return;
+  }
   state.kind = kind;
   state.argoSources=[];
   state.argoPartial=false;
+  if (kind==="network") state.network=null;
   state.rows = [];
   state.overview=null;
   state.metrics=null;
@@ -677,6 +738,7 @@ async function switchKind(kind) {
 async function useNamespace(namespace) {
   if (state.busy || !state.ready) return;
   state.namespace = namespace || null;
+  state.network=null;
   $("namespace").value = state.namespace || "";
   state.rows = [];
   state.overview=null;
@@ -688,6 +750,7 @@ async function useNamespace(namespace) {
 }
 
 function inspect() {
+  if (state.kind==="repos") {void openRepoSelection();return;}
   if (state.kind==="overview" || state.kind==="metrics") {
     const snapshot=state.kind==="overview"?state.overview:state.metrics;
     if (snapshot) showText(`${titles[state.kind]} snapshot`,JSON.stringify(snapshot,null,2));
@@ -701,10 +764,10 @@ function inspect() {
 
 function confirmAction(action) {
   const row = selected();
-  if (!row || state.busy || state.demo) return;
+  if (!row || state.busy || !sensitiveEnabled()) return;
   const valid = state.kind === "nodes" ? ["cordon", "uncordon", "drain"] : state.kind === "deployments" ? ["restart"] : [];
   if (!valid.includes(action)) return;
-  state.pending = { row: resourceRef(row), target: target(), kind: state.kind, action };
+  state.pending = { row: structuredClone(row), target: target(), kind: state.kind, action };
   $("confirm-title").textContent = actionInfo[action][0];
   $("confirm-explanation").textContent = actionInfo[action][1];
   $("confirm-context").textContent = state.context;
@@ -738,18 +801,18 @@ function addQuotaEntry(key="",value="") {
 
 function editQuota() {
   const row=selected();
-  if (!row || state.kind!=="resourcequotas" || state.busy) return;
+  if (!row || state.kind!=="resourcequotas" || state.busy || !sensitiveEnabled()) return;
   state.quotaRow=structuredClone(row);
   $("quota-target").textContent=`Context: ${state.context} · Quota: ${identity(row)}`;
   $("quota-entries").replaceChildren();
-  $("quota-error").textContent=state.demo?"Offline demo: saving is disabled.":"";
-  $("quota-review").disabled=state.demo;
+  $("quota-error").textContent=!sensitiveEnabled()?"Sensitive operations disabled.":"";
+  $("quota-review").disabled=!sensitiveEnabled();
   for (const [key,value] of Object.entries(row.raw.spec?.hard ?? {})) addQuotaEntry(key,value);
   $("quota-dialog").showModal();
 }
 
 function reviewQuota() {
-  if (!state.quotaRow || state.demo) return;
+  if (!state.quotaRow || !sensitiveEnabled()) return;
   const hard=Object.create(null);
   for (const row of $("quota-entries").rows) {
     const [keyInput,valueInput]=row.querySelectorAll("input");
@@ -784,13 +847,22 @@ $("quota-review").addEventListener("click",reviewQuota);
 
 async function mutate() {
   const pending = state.pending;
-  if (!pending || state.busy || $("confirm-input").value !== identity(pending.row)) return;
+  if (!pending || state.busy || $("confirm-input").value !== (pending.expected??identity(pending.row)) ||
+      (!pending.uiOnly && !sensitiveEnabled())) return;
   const confirmation = $("confirm-input").value;
   $("confirm-dialog").close();
   state.pending = null;
   state.mutating = true;
   await perform("Operation running. Do not close this page…", async () => {
     notice("");
+    if (pending.execute) {await pending.execute(confirmation);return;}
+    if (pending.request) {
+      const data=await api(pending.request,confirmation);
+      if (data.type!=="mutated") throw new Error("Unexpected change response; inspect fresh state before retrying.");
+      showText("Change accepted · verify refreshed state",data.text);
+      await fetchRows();
+      return;
+    }
     const data = await api(pending.action==="quota" ? {
       op:"update_quota",target:pending.target,resource:pending.row,hard:pending.hard,
     } : {
@@ -813,10 +885,13 @@ async function logs() {
 }
 
 async function bootstrap() {
+  await loadLocalBootstrap();
   const data = await api({ op: "bootstrap", preferred: null });
   state.context = data.current;
   state.namespace = data.namespace;
   state.demo = data.demo;
+  state.allowSensitive=data.allow_sensitive===true;
+  state.reposRoot=data.repos_root||"";
   state.refreshSeconds = data.refresh_seconds;
   state.contexts=data.contexts;
   state.viewConfig=data.views;
@@ -889,6 +964,10 @@ $("initial-context").addEventListener("change",()=>{$("connect-context").disable
 $("initial-context").addEventListener("dblclick",connectInitialContext);
 $("initial-context").addEventListener("keydown",(event)=>{if(event.key==="Enter")void connectInitialContext();});
 $("connect-context").addEventListener("click",connectInitialContext);
+$("local-tools").addEventListener("click",()=>{
+  $("context-dialog").close();void switchKind("repos");
+});
+$("cluster-connect").addEventListener("click",()=>perform("Loading cluster contexts…",bootstrap));
 $("context-dialog").addEventListener("cancel",(event)=>{if(!state.ready)event.preventDefault();});
 $("filter").addEventListener("input", render);
 $("metrics-group").addEventListener("change",renderTelemetry);
@@ -913,6 +992,9 @@ $("namespace").addEventListener("keydown", (event) => {
 $("context").addEventListener("change", async () => {
   if (state.busy) return;
   state.context = $("context").value;
+  state.ready=Boolean(state.context);
+  state.customType=null;state.types=[];state.discoveryContext=null;state.network=null;
+  $("type-search").value="";populateTypes();
   state.rows = [];
   state.overview=null;
   state.metrics=null;
@@ -1004,21 +1086,22 @@ function renderUtility() {
   $("utility-description").textContent=preset?`${preset.image} — ${preset.description}`:"Preset unavailable; refresh the connection.";
   const identity=`${$("utility-namespace").value.trim()}/${$("utility-name").value.trim()}`;
   $("utility-target").textContent=`Context ${state.context} · new pod ${identity}`;
-  $("utility-create").disabled=state.demo || !preset || $("utility-confirm").value!==identity;
+  $("utility-create").disabled=!sensitiveEnabled() || !preset || $("utility-confirm").value!==identity;
 }
 $("utility-open").addEventListener("click",()=>{
   $("utility-namespace").value=state.namespace||"default";$("utility-confirm").value="";
-  $("utility-error").textContent=state.demo?"Pod creation is disabled in offline demo mode.":"";
+  $("utility-error").textContent=!sensitiveEnabled()?"Utility creation requires --allow-sensitive and is unavailable in demo.":"";
   renderUtility();$("utility-dialog").showModal();
 });
 ["utility-preset","utility-namespace","utility-name","utility-confirm"].forEach(id=>$(id).addEventListener("input",renderUtility));
 $("utility-cancel").addEventListener("click",()=>$("utility-dialog").close());
 $("utility-create").addEventListener("click",()=>perform("Creating utility pod…",async()=>{
   try {
+    if (!sensitiveEnabled()) throw new Error("Sensitive operations disabled");
     const namespace=$("utility-namespace").value.trim(),name=$("utility-name").value.trim();
     await api({op:"utility_pod",target:{context:state.context,namespace},name,preset:$("utility-preset").value},
       $("utility-confirm").value);
-    $("utility-dialog").close();notice(`Created ${namespace}/${name}. Use kubectl exec for a shell (pods/exec permission); delete explicitly after use.`);
+    $("utility-dialog").close();notice(`Created ${namespace}/${name}. Select this pod and choose Exec terminal to attach; delete explicitly after use.`);
     await fetchRows();
   } catch(error) {$("utility-error").textContent=error.message;throw error;}
 }));
@@ -1027,7 +1110,8 @@ $("close-text").addEventListener("click", () => $("text-dialog").close());
 $("cancel-action").addEventListener("click", () => $("confirm-dialog").close());
 $("confirm-dialog").addEventListener("close", () => { state.pending = null; });
 $("confirm-input").addEventListener("input", () => {
-  $("confirm-action").disabled = !state.pending || $("confirm-input").value !== identity(state.pending.row);
+  $("confirm-action").disabled = !state.pending || (!state.pending.uiOnly && !sensitiveEnabled()) ||
+    $("confirm-input").value !== (state.pending.expected??identity(state.pending.row));
 });
 $("confirm-input").addEventListener("keydown", (event) => { if (event.key === "Enter") void mutate(); });
 $("confirm-action").addEventListener("click", mutate);
@@ -1083,13 +1167,607 @@ document.addEventListener("keydown", (event) => {
   }
 });
 window.addEventListener("beforeunload", (event) => {
-  if (state.mutating) { event.preventDefault(); event.returnValue = ""; }
+  if (state.mutating || state.sessions.size || state.split) { event.preventDefault(); event.returnValue = ""; }
 });
 setInterval(() => {
-  if (state.ready && !state.busy && !state.failed && !document.hidden &&
+  if (!state.split && state.ready && !state.busy && !state.failed && !document.hidden &&
       !document.querySelector("dialog[open]") && Date.now() - state.refreshed >= state.refreshSeconds * 1000) {
     void refresh();
   }
 }, 1000);
+function sensitiveEnabled() {return state.allowSensitive && !state.demo;}
+const localApi=(request,confirmation=null)=>api(request,confirmation,"/api/local");
+async function loadLocalBootstrap() {
+  const data=await localApi({op:"bootstrap"});
+  if (data.type!=="local_bootstrap") throw new Error("Unexpected local capability response");
+  state.allowSensitive=data.allow_sensitive===true;state.demo=data.demo===true;
+  state.reposRoot=data.repos_root||"";state.localReady=true;render();
+}
+const typeLabel=(ty)=>`${ty.kind} · ${ty.group?`${ty.plural}.${ty.group}`:ty.plural} · ${ty.version}${ty.namespaced?"":" · cluster-scoped"}`;
+const typeKey=(ty)=>`${ty.group}/${ty.version}/${ty.plural}`;
+
+function populateTypes() {
+  const previous=$("resource-type").value || (state.customType?typeKey(state.customType):"");
+  const query=$("type-search").value.toLowerCase();
+  $("resource-type").replaceChildren(element("option","","Choose a discovered API type…"));
+  $("resource-type").firstChild.value="";
+  for (const ty of state.types.filter(ty=>typeLabel(ty).toLowerCase().includes(query))) {
+    const option=element("option","",typeLabel(ty));option.value=typeKey(ty);$("resource-type").append(option);
+  }
+  $("resource-type").value=previous;
+  $("type-open").disabled=state.busy || !$("resource-type").value;
+}
+async function discoverTypes() {
+  const data=await api({op:"discover_types",target:target()});
+  if (data.type!=="types") throw new Error("Unexpected API discovery response");
+  state.types=data.types;state.discoveryContext=data.context||state.context;
+  if (state.customType) state.customType=state.types.find(ty=>typeKey(ty)===typeKey(state.customType))||null;
+  populateTypes();
+  $("type-evidence").textContent=`${state.types.length} discovered types · ${data.context||state.context}${data.error?` · PARTIAL / unavailable: ${data.error}`:""}`;
+  if (data.error) notice(data.error,true);
+}
+$("type-search").addEventListener("input",populateTypes);
+$("resource-type").addEventListener("change",populateTypes);
+$("type-discover").addEventListener("click",()=>perform("Discovering Kubernetes APIs…",discoverTypes));
+$("explorer-controls").addEventListener("submit",event=>{
+  event.preventDefault();
+  const ty=state.types.find(ty=>typeKey(ty)===$("resource-type").value);
+  if (!ty || state.busy) return;
+  state.customType=ty;state.rows=[];state.selected=null;render();void refresh();
+});
+$("network-type").addEventListener("change",render);
+function renderNetworkEvidence() {
+  const data=state.network;
+  $("network-sources").textContent=data?`${data.partial?"PARTIAL INVENTORY\n":""}${typeof data.sources==="string"?data.sources:JSON.stringify(data.sources,null,2)}`:"Discovery pending.";
+}
+$("network-evidence").addEventListener("click",()=>{
+  if (!state.network) return;
+  showText("Network inventory · configured route evidence",typeof state.network.inventory==="string"?
+    state.network.inventory:JSON.stringify(state.network.inventory,null,2));
+});
+
+function actionButton(label,handler,sensitive=false) {
+  const button=element("button","",label);
+  if (sensitive) button.dataset.sensitive="";
+  button.disabled=state.busy || (sensitive && !sensitiveEnabled());
+  if (sensitive && !sensitiveEnabled()) button.title="Requires explicit server --allow-sensitive; unavailable in demo.";
+  button.addEventListener("click",handler);$("actions").append(button);
+}
+function reportOperation(op,row=null) {
+  const request={op,target:target()};
+  if (row) request.resource=structuredClone(row);
+  return perform("Loading report…",async()=>{
+    const data=await api(request);
+    if (!["report","relations"].includes(data.type)) throw new Error("Unexpected report response");
+    showText(data.title||`${op} · ${row?identity(row):state.context}`,data.text||"(No report output)");
+  });
+}
+function renderParityActions(row) {
+  if (state.kind==="repos") {
+    actionButton(row.raw.directory?"Open directory":"Read file",openRepoSelection);
+    if (editableRepoFile(row)) actionButton("Edit in $EDITOR / Vim…",()=>openSessionDialog("editor",row),true);
+    return;
+  }
+  if (!row.raw?.apiVersion || !row.raw?.kind) return;
+  const kind=row.raw.kind;
+  actionButton("Relationships / route dependencies",()=>reportOperation("relations",row));
+  actionButton("Current permissions",()=>reportOperation("permissions"));
+  if (kind==="Job") actionButton("Job logs",()=>reportOperation("job_logs",row));
+  if (kind==="Deployment") {
+    actionButton("Scale…",()=>openOperation("Scale workload",
+      `Context ${state.context} · ${identity(row)}\nSet desired replicas. Controllers and GitOps may override this value.`,
+      [{label:"Desired replicas",type:"number",min:0,max:2147483647,value:row.raw.spec?.replicas??1}],
+      values=>reviewChange(row,{action:"scale",replicas:Number(values[0])})),true);
+  }
+  if (kind==="CronJob") {
+    actionButton("Suspend",()=>reviewChange(row,{action:"suspend",suspend:true}),true);
+    actionButton("Resume",()=>reviewChange(row,{action:"suspend",suspend:false}),true);
+  }
+  if (kind==="CronJob") actionButton("Trigger job…",()=>openOperation("Trigger CronJob",
+    `Create a Job from ${identity(row)} in context ${state.context}.`,
+    [{label:"New Job name",value:`${row.name.slice(0,40)}-manual-${Math.floor(Date.now()/1000)}`,maxLength:63,pattern:"[a-z0-9]([a-z0-9-]*[a-z0-9])?"}],
+    values=>reviewChange(row,{action:"trigger",job_name:values[0]})),true);
+  if (["Pod","Job","Namespace"].includes(kind)) actionButton(`Delete ${kind}…`,()=>{
+    reviewChange(row,{action:"delete",kind:kind.toLowerCase()});
+  },true);
+  if (kind==="Node") actionButton("SSH / remote command…",()=>openSessionDialog("ssh",row),true);
+  if (kind==="Pod") actionButton("Exec terminal…",()=>openSessionDialog("exec",row),true);
+  if (["Pod","Service"].includes(kind)) actionButton("Port-forward…",()=>openSessionDialog("forward",row),true);
+}
+async function reviewChange(row,change) {
+  if (!sensitiveEnabled() || state.busy) return;
+  const request={op:"change",target:target(),resource:structuredClone(row),change};
+  await perform("Preparing server-side change review…",async()=>{
+    const data=await api(request,null,"/api/command",true);
+    if (data.type!=="report") throw new Error("The server did not return a change review. No mutation attempted.");
+    reviewOperation({
+      row:structuredClone(row),expected:identity(row),target:request.target,request,
+    },`${change.action} · ${row.raw.kind}`,
+    `${data.text}\n\n${change.action==="delete"?"Deletion cannot be undone. Namespace deletion removes all contained resources. Controllers may recreate Pods / Jobs.":"Command acceptance is not rollout or workload completion."}\nThe server checks current UID / resource version before writing.`,
+    identity(row),request.target.context);
+  });
+}
+function reviewOperation(pending,title,description,resource,context) {
+  state.pending=pending;
+  $("confirm-title").textContent=title;$("confirm-explanation").textContent=description;
+  $("confirm-context").textContent=context;$("confirm-resource").textContent=resource;
+  $("confirm-expected").textContent=pending.expected;$("confirm-input").value="";
+  $("confirm-action").disabled=true;$("confirm-dialog").showModal();$("confirm-input").focus();
+}
+let operationHandler=null;
+function openOperation(title,description,fields,handler) {
+  if (!sensitiveEnabled() || state.busy) return;
+  operationHandler=handler;$("operation-title").textContent=title;
+  $("operation-description").textContent=description;$("operation-error").textContent="";
+  $("operation-fields").replaceChildren();
+  for (const field of fields) {
+    const label=element("label","",field.label);
+    const input=element("input");input.type=field.type||"text";input.value=String(field.value??"");
+    input.required=!field.optional;input.maxLength=field.maxLength||4096;
+    for (const key of ["min","max","pattern"]) if (field[key]!==undefined) input[key]=String(field[key]);
+    if (input.type==="number") input.step="1";
+    label.append(input);$("operation-fields").append(label);
+  }
+  $("operation-dialog").showModal();$("operation-fields").querySelector("input")?.focus();
+}
+$("operation-cancel").addEventListener("click",()=>$("operation-dialog").close());
+$("operation-form").addEventListener("submit",event=>{
+  event.preventDefault();if (!sensitiveEnabled() || !operationHandler) return;
+  const values=[...$("operation-fields").querySelectorAll("input")].map(input=>input.value);
+  if (values.some(value=>/[\x00-\x1f\x7f]/.test(value))) {
+    $("operation-error").textContent="Use plain text without control characters.";return;
+  }
+  const handler=operationHandler;$("operation-dialog").close();handler(values);
+});
+
+function repoRequest(operation) {return {op:"repos",repo:state.repo,directory:state.directory,operation};}
+function editableRepoFile(row) {
+  return state.repo!==null && row?.status==="File" && !row.raw?.directory && !row.raw?.parent &&
+    typeof row.raw?.relative==="string" && row.raw.relative.length>0;
+}
+async function browseRepos() {
+  const data=await localApi(repoRequest({action:"browse"}));
+  if (data.type!=="repos") throw new Error("Unexpected repository browser response");
+  state.rows=data.rows;state.repo=data.repo;state.directory=data.directory||"";
+  renderRepoControls();
+  if (data.text) $("repo-location").textContent+=`\n${data.text}`;
+}
+function renderRepoControls() {
+  $("repo-location").textContent=`Configured root: ${state.reposRoot||"(server-configured; bootstrap unavailable)"} · Repository: ${state.repo??"(choose below)"} · Directory: ${state.directory||"."}`;
+  for (const id of ["repo-diff","repo-apply"]) $(id).disabled=state.busy || state.repo===null ||
+    (id==="repo-apply" && !sensitiveEnabled());
+  $("repo-up").disabled=state.busy || state.repo===null;
+  $("repo-open").disabled=state.busy || !selected();
+  $("repo-edit").disabled=state.busy || !sensitiveEnabled() || !editableRepoFile(selected()) || state.sessions.size>=8;
+  $("repo-edit").title=!sensitiveEnabled()?"Requires --allow-sensitive; disabled in demo.":
+    state.sessions.size>=8?"Close a terminal session before opening another editor.":"Select a regular file inside an opened repository. Saving in the editor changes the file.";
+}
+async function repoNavigate(repo,directory) {
+  await perform("Browsing repositories…",async()=>{
+    const data=await localApi({op:"repos",repo,directory,operation:{action:"browse"}});
+    if (data.type!=="repos") throw new Error("Unexpected repository response");
+    state.repo=data.repo;state.directory=data.directory||"";state.rows=data.rows;state.selected=null;render();
+  });
+}
+function repoUp() {
+  if (state.directory) return repoNavigate(state.repo,state.directory.split("/").filter(Boolean).slice(0,-1).join("/"));
+  return repoNavigate(null,"");
+}
+async function openRepoSelection() {
+  const row=selected();if (!row || state.busy) return;
+  if (row.raw.parent) return repoUp();
+  const path=row.raw.relative;
+  if (typeof path!=="string") {notice("Selected entry has no relative path.",true);return;}
+  if (state.repo===null) return repoNavigate(path,"");
+  if (row.raw.directory) return repoNavigate(state.repo,path);
+  const request=repoRequest({action:"read",path});
+  await perform("Reading repository file…",async()=>{
+    const data=await localApi(request);
+    if (data.type!=="report") throw new Error("Unexpected file response");
+    showText(data.title||path,data.text);
+  });
+}
+$("repo-root").addEventListener("click",()=>repoNavigate(null,""));
+$("repo-up").addEventListener("click",repoUp);
+$("repo-open").addEventListener("click",openRepoSelection);
+$("repo-edit").addEventListener("click",()=>{
+  const row=selected();if (editableRepoFile(row)) openSessionDialog("editor",row);
+});
+$("repo-diff").addEventListener("click",()=>perform("Reading Git diff…",async()=>{
+  const data=await localApi(repoRequest({action:"diff"}));
+  if (data.type!=="report") throw new Error("Unexpected diff response");
+  showText(data.title||"Git diff",data.text||"(No changes)");
+}));
+$("repo-apply").addEventListener("click",()=>{
+  if (state.repo===null || !sensitiveEnabled()) return;
+  const kind=$("repo-operation").value;
+  const fields={
+    new_file:[{label:"Relative path (creates an empty file; never overwrites)",value:state.directory?`${state.directory}/`:""}],
+    stage:[{label:"Relative file path",value:selected()?.raw?.directory?"":selected()?.raw?.relative||""}],
+    branch:[{label:"New branch name"}],commit:[{label:"Commit message (staged files only)"}],
+    push:[{label:"Remote name"}],
+    pull_request:[{label:"Base branch"},{label:"PR title"},{label:"PR body (plain text)",optional:true},
+      {label:"Draft: yes / no",value:"no",pattern:"yes|no"}],
+  }[kind];
+  const request=repoRequest({action:"apply",kind,values:[]});
+  openOperation(`Git · ${kind}`,`Repository ${state.repo}\nOnly the configured repository root is accessible. Git may run repository hooks, use credentials and publish changes. Review diff before committing or pushing.`,fields,values=>{
+    request.operation.values=values;
+    reviewOperation({expected:"RUN",execute:async confirmation=>{
+      const data=await localApi(request,confirmation);
+      if (data.type!=="mutated") throw new Error("Unexpected Git response; inspect repository before retrying.");
+      showText("Git operation completed",data.text);
+      await browseRepos();render();
+    }},`Git · ${kind}`,`${JSON.stringify(request.operation,null,2)}\nThis is a real local / remote Git operation.`,request.repo,"Local repositories");
+  });
+});
+
+const bookmarksKey="kube-commander-personal-bookmarks";
+let personalBookmarks=[];
+function safeLink(value) {
+  try {const url=new URL(value);return ["http:","https:"].includes(url.protocol) && !url.username && !url.password?url.href:null;}
+  catch {return null;}
+}
+try {
+  const saved=JSON.parse(localStorage.getItem(bookmarksKey)||"[]");
+  if (!Array.isArray(saved) || saved.length>100 || saved.some(entry=>!entry || typeof entry.name!=="string" ||
+    entry.name.length>256 || typeof entry.url!=="string" || entry.url.length>4096 || !safeLink(entry.url) ||
+    !["personal","context"].includes(entry.scope) || (entry.scope==="context" && typeof entry.context!=="string"))) throw new Error("Invalid personal links");
+  personalBookmarks=saved;
+} catch(error) {console.warn("Personal bookmarks could not be loaded.",error);}
+let configuredLinks=[];
+function renderBookmarks() {
+  $("bookmark-entries").replaceChildren();
+  const entries=[...configuredLinks.map(entry=>({...entry,configured:true})),
+    ...personalBookmarks.map((entry,index)=>({...entry,index})).filter(entry=>entry.scope!=="context" || entry.context===state.context)];
+  for (const entry of entries) {
+    const url=safeLink(entry.url);const row=element("div","bookmark-entry");
+    if (url) {
+      const link=element("a","button secondary",`${entry.name} ↗`);link.href=url;
+      link.target="_blank";link.rel="noopener noreferrer";row.append(link);
+    } else row.append(element("span","metric-error",`${entry.name}: unsupported or invalid URL`));
+    row.append(element("span","muted",`${entry.configured?entry.scope:`personal / ${entry.scope}`}${entry.context?` · ${entry.context}`:""}`));
+    if (!entry.configured) {
+      const remove=element("button","button secondary","Remove");
+      remove.addEventListener("click",()=>{
+        const next=personalBookmarks.filter((_,index)=>index!==entry.index);
+        try {localStorage.setItem(bookmarksKey,JSON.stringify(next));personalBookmarks=next;renderBookmarks();}
+        catch {notice("Bookmark could not be removed from browser storage.",true);}
+      });row.append(remove);
+    }
+    $("bookmark-entries").append(row);
+  }
+  if (!entries.length) $("bookmark-entries").append(element("p","muted","No links configured for this scope."));
+}
+async function loadBookmarks() {
+  configuredLinks=[];renderBookmarks();
+  const data=await localApi({op:"links",target:state.context?target():null});
+  if (data.type!=="links") throw new Error("Unexpected bookmarks response");
+  configuredLinks=data.entries;renderBookmarks();
+}
+$("bookmark-form").addEventListener("submit",event=>{
+  event.preventDefault();
+  const url=safeLink($("bookmark-url").value);
+  const name=$("bookmark-name").value.trim(),scope=$("bookmark-scope").value;
+  if (!url || !name || personalBookmarks.length>=100 || (scope==="context" && !state.context)) {
+    notice("Use a name and HTTP(S) URL without credentials. Maximum 100 personal links; context links need a selected context.",true);return;
+  }
+  const next=[...personalBookmarks,{name,url,scope,context:scope==="context"?state.context:null}];
+  try {localStorage.setItem(bookmarksKey,JSON.stringify(next));personalBookmarks=next;renderBookmarks();$("bookmark-form").reset();}
+  catch {notice("Personal link could not be saved in browser storage.",true);}
+});
+
+function sessionLive(session) {
+  return session.exit_code==null && !["exited","closed","failed","expired","terminated"].includes(String(session.state).toLowerCase());
+}
+function activeSession() {return state.sessions.get(state.activeSession);}
+function renderSessionControls() {
+  const session=activeSession();
+  const disabled=state.busy || !sensitiveEnabled() || !session || !sessionLive(session) || session.pollPaused;
+  for (const id of ["session-send-button","session-interrupt","session-resize"]) $(id).disabled=disabled;
+  $("session-close").disabled=state.busy || !session || !sensitiveEnabled();
+  $("session-unmonitor").disabled=state.busy || !session;
+  $("session-scroll-up").disabled=state.busy || !session || session.pollPaused || (session.scrollback||0)>=500;
+  $("session-live").disabled=state.busy || !session || session.pollPaused || !session.scrollback;
+  $("session-input").disabled=disabled;
+  $("session-new").disabled=state.busy || !sensitiveEnabled() || !state.context || state.sessions.size>=8;
+  $("session-new").title=!state.context?"Select a cluster context before starting a managed session.":"";
+  $("session-screen").setAttribute("aria-readonly",String(disabled));
+}
+function renderSessions() {
+  $("session-tabs").replaceChildren();
+  for (const session of state.sessions.values()) {
+    const button=element("button",`button ${session.id===state.activeSession?"active":"secondary"}`,`${session.title||session.id} · ${session.state}`);
+    button.setAttribute("role","tab");button.setAttribute("aria-selected",String(session.id===state.activeSession));
+    button.setAttribute("aria-controls","session-console");
+    button.addEventListener("click",()=>{state.activeSession=session.id;renderSessions();});
+    $("session-tabs").append(button);
+  }
+  const session=activeSession();$("session-console").hidden=!session;
+  if (session) {
+    $("session-title").textContent=session.title||session.id;
+    const cursor=Array.isArray(session.cursor)?` · cursor ${session.cursor[0]},${session.cursor[1]}${session.cursor_hidden?" (hidden)":""}`:"";
+    $("session-state").textContent=`${session.id} · ${session.state}${session.exit_code!=null?` · exit ${session.exit_code}`:""}${cursor}${session.scrollback?` · history: ${session.scrollback} lines above live`:" · live"}${session.pollPaused?" · polling paused; explicitly resume below":""}${session.origin?` · ${session.origin}`:""}`;
+    const signature=JSON.stringify([session.cells||session.lines,session.cursor,session.cursor_hidden,session.scrollback]);
+    if ($("session-screen").dataset.snapshot!==signature || $("session-screen").dataset.session!==session.id) {
+      renderTerminalScreen(session);$("session-screen").dataset.snapshot=signature;
+      if ($("session-screen").dataset.session!==session.id) {
+        $("session-cols").value=session.cols||100;$("session-rows").value=session.rows||30;
+      }
+      $("session-screen").dataset.session=session.id;
+    }
+    $("session-error").textContent=session.clientError||session.error||"";
+  }
+  renderSessionControls();
+}
+function renderTerminalScreen(session) {
+  const screen=$("session-screen");
+  if (!Array.isArray(session.cells)) {screen.textContent=(session.lines||[]).join("\n");return;}
+  screen.replaceChildren();
+  const color=value=>typeof value==="string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)?value:null;
+  session.cells.forEach((runs,rowIndex)=>{
+    const row=element("span","terminal-row");
+    for (const run of Array.isArray(runs)?runs:[]) {
+      if (typeof run.text!=="string") continue;
+      const span=element("span","",run.text);
+      let fg=color(run.fg)||"var(--text)",bg=color(run.bg)||"var(--bg)";
+      if (run.inverse===true) [fg,bg]=[bg,fg];
+      span.style.color=fg;span.style.backgroundColor=bg;
+      if (run.bold===true) span.style.fontWeight="bold";
+      if (run.italic===true) span.style.fontStyle="italic";
+      if (run.underline===true) span.style.textDecoration="underline";
+      row.append(span);
+    }
+    row.append(document.createTextNode("\n"));screen.append(row);
+  });
+  if (!session.cursor_hidden && !session.scrollback && Array.isArray(session.cursor) && session.cursor.length===2 &&
+      session.cursor.every(value=>Number.isInteger(value) && value>=0)) {
+    const cursor=element("span","terminal-cursor");cursor.setAttribute("aria-hidden","true");
+    cursor.style.left=`calc(12px + ${session.cursor[1]}ch)`;
+    cursor.style.top=`calc(12px + ${session.cursor[0]} * 1.3em)`;screen.append(cursor);
+  }
+}
+function acceptSession(data,extra={}) {
+  if (data.type!=="session" || typeof data.id!=="string" || !Array.isArray(data.lines) ||
+    data.lines.some(line=>typeof line!=="string")) throw new Error("Unexpected terminal response; no session will be started again automatically.");
+  const previous=state.sessions.get(data.id)||{sending:Promise.resolve(),queued:0,polling:false,pollPaused:false};
+  state.sessions.set(data.id,{...previous,...data,...extra});
+  if (!state.activeSession) state.activeSession=data.id;
+  renderSessions();
+}
+function openSessionDialog(mode="local",row=null) {
+  if (!sensitiveEnabled() || state.busy || state.sessions.size>=8) return;
+  const resource=row||selected();
+  state.sessionStarting={target:target(),resource:resource?structuredClone(resource):null,
+    editor:state.kind==="repos" && editableRepoFile(resource)?{repo:state.repo,path:resource.raw.relative}:null};
+  $("session-mode").value=mode;$("ssh-command").value="";$("ssh-address").value="";
+  const snapshot=state.sessionStarting;
+  $("editor-target").textContent=snapshot.editor?
+    `Captured repository: ${snapshot.editor.repo} · File: ${snapshot.editor.path}\nRuns $EDITOR / Vim locally; no cluster context is required. Saving writes to this file. Review Git diff after editing.`:
+    "Choose a regular file in Repositories, then use Edit selected file.";
+  $("session-target").textContent=mode==="editor" && snapshot.editor?
+    `Local repository: ${snapshot.editor.repo} · File: ${snapshot.editor.path}\nStarting uses this captured file, not subsequent navigation.`:
+    `Context: ${snapshot.target.context} · Namespace: ${snapshot.target.namespace||"(all; utility uses default)"} · Selected: ${snapshot.resource?`${snapshot.resource.raw?.kind||"file"} ${identity(snapshot.resource)}`:"none"}\nStarting uses this captured selection, not subsequent navigation.`;
+  $("exec-container").replaceChildren();
+  for (const container of snapshot.resource?.raw?.spec?.containers||[]) {
+    const option=element("option","",container.name);option.value=container.name;$("exec-container").append(option);
+  }
+  const ports=snapshot.resource?.raw?.spec?.ports||snapshot.resource?.raw?.spec?.containers?.flatMap(c=>c.ports||[])||[];
+  $("forward-remote").value=ports[0]?.port||ports[0]?.containerPort||80;
+  $("session-start-error").textContent="";renderSessionFields();$("session-dialog").showModal();
+}
+function renderSessionFields() {
+  const mode=$("session-mode").value;
+  for (const label of document.querySelectorAll("[data-session-field]")) {
+    const enabled=label.dataset.sessionField.split(" ").includes(mode);
+    label.hidden=!enabled;
+    for (const input of label.querySelectorAll("input,select")) input.disabled=!enabled;
+  }
+}
+$("session-mode").addEventListener("change",renderSessionFields);
+$("session-new").addEventListener("click",()=>openSessionDialog());
+$("session-cancel").addEventListener("click",()=>$("session-dialog").close());
+$("session-form").addEventListener("submit",event=>{
+  event.preventDefault();if (!sensitiveEnabled() || !state.sessionStarting) return;
+  try {
+    const captured=state.sessionStarting,resource=captured.resource,mode=$("session-mode").value;
+    if (mode!=="editor" && !captured.target.context) throw new Error("This managed session requires a selected context. Repository editors do not.");
+    let session={mode};
+    if (mode==="editor") {
+      if (!captured.editor) throw new Error("Select a regular file inside an opened repository, then choose Edit selected file.");
+      session={mode,repo:captured.editor.repo,path:captured.editor.path};
+    } else if (mode==="ssh") {
+      if (resource?.raw?.kind!=="Node") throw new Error("Select a Node and choose its SSH action first.");
+      session={mode,resource,command:$("ssh-command").value||null};
+    } else if (mode==="ssh_address") {
+      const address=$("ssh-address").value.trim();
+      if (!address || /[\s\x00-\x1f\x7f]/.test(address)) throw new Error("Enter a plain SSH address, without whitespace.");
+      if ($("ssh-command").value) throw new Error("Manual-address SSH is interactive only. Use selected-node SSH for remote commands.");
+      session={mode,address,command:null};
+    } else if (mode==="exec") {
+      if (resource?.raw?.kind!=="Pod" || !$("exec-container").value) throw new Error("Select a Pod with a container and choose its Exec terminal action.");
+      session={mode,resource,container:$("exec-container").value,shell:$("exec-shell").value};
+    } else if (mode==="forward") {
+      if (!["Pod","Service"].includes(resource?.raw?.kind)) throw new Error("Select a Pod or Service and choose its Port-forward action.");
+      const local=Number($("forward-local").value),remote=Number($("forward-remote").value);
+      if (![local,remote].every(port=>Number.isInteger(port) && port>=1 && port<=65535)) throw new Error("Ports must be integers from 1 to 65535.");
+      session={mode,resource,resource_type:resource.raw.kind.toLowerCase(),local,remote};
+    } else if (mode==="utility") {
+      const name=$("session-utility-name").value.trim();
+      if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(name) || name.length>63) throw new Error("Use a valid utility pod name (at most 63 characters).");
+      session={mode,name,preset:$("session-utility-preset").value};
+    }
+    if (session.command && /[\x00\r\n]/.test(session.command)) throw new Error("Use a single-line remote command without NUL characters.");
+    const sessionTarget={...captured.target};
+    if (mode==="utility" && !sessionTarget.namespace) sessionTarget.namespace="default";
+    const request={op:"session_start",target:sessionTarget,session,cols:100,rows:30};
+    $("session-dialog").close();
+    reviewOperation({expected:"RUN",execute:async confirmation=>{
+      const data=await localApi(request,confirmation);
+      acceptSession(data,{origin:mode==="editor"?`editor · ${session.repo}/${session.path}`:
+        `${mode} · ${sessionTarget.context} / ${sessionTarget.namespace||"*"}${resource?` · ${identity(resource)}`:""}`});
+      state.activeSession=data.id;
+      state.kind="sessions";state.rows=[];state.selected=null;render();
+      notice(mode==="editor"?"Editor started. Saving writes to the selected file; review Git diff afterward. No automatic staging or commit. Close explicitly when finished.":
+        "Terminal started. Input is sent to the real process. Close explicitly when finished; utility pods require explicit deletion.");
+    }},`Start ${mode} session`,`${mode==="editor"?"Runs your configured $EDITOR (Vim fallback) in a local managed PTY. Saving changes the selected file. Editor configuration / plugins may execute commands with your user permissions. No automatic staging or commit.":mode==="local"?"Runs a local shell with your user permissions.":mode==="ssh" || mode==="ssh_address"?"SSH uses your configured identity; remote commands run with your remote account permissions.":mode==="utility"?"Creates a utility pod and attaches; the Pod remains until explicitly deleted.":"Runs a real Kubernetes exec / port-forward subprocess."}\n${JSON.stringify(session,null,2)}\nNo session is spawned until you confirm. Closing this page disconnects its lease; the server cleans it up after about 45 seconds.`,mode==="editor"?`${session.repo}/${session.path}`:resource?identity(resource):session.address||session.name||"Local shell",mode==="editor"?"Local repository (no cluster needed)":sessionTarget.context);
+  } catch(error) {$("session-start-error").textContent=error.message;}
+});
+$("session-list").addEventListener("click",()=>perform("Listing server sessions…",async()=>{
+  const data=await localApi({op:"session_list"});
+  if (data.type!=="sessions") throw new Error("Unexpected session list response");
+  $("server-sessions").replaceChildren();
+  for (const session of data.sessions) {
+    const row=element("div","bookmark-entry");
+    row.append(element("span","",`${session.title||session.id} · ${session.state}`));
+    const button=element("button","button secondary",state.sessions.has(session.id)?"Resume monitoring":"Monitor existing session");
+    button.addEventListener("click",()=>perform("Polling selected existing session…",async()=>{
+      const response=await localApi({op:"session_poll",id:session.id});
+      acceptSession(response,{pollPaused:false,clientError:""});state.activeSession=session.id;renderSessions();
+    }));
+    row.append(button);$("server-sessions").append(row);
+  }
+  if (!data.sessions.length) $("server-sessions").append(element("p","muted","No server sessions."));
+}));
+async function pollSession(id) {
+  const session=state.sessions.get(id);
+  if (!session || session.polling || session.pollPaused || !sessionLive(session)) return;
+  session.polling=true;
+  try {
+    const data=await localApi({op:"session_poll",id});
+    if (state.sessions.has(id)) acceptSession(data,{polling:false});
+  } catch(error) {
+    const current=state.sessions.get(id);
+    if (current) {current.pollPaused=true;current.polling=false;current.clientError=`Polling stopped: ${error.message}. Use List server sessions → Resume monitoring; never start again automatically.`;renderSessions();}
+  } finally {const current=state.sessions.get(id);if(current)current.polling=false;}
+}
+setInterval(()=>{
+  if (!state.split) for (const id of state.sessions.keys()) void pollSession(id);
+},500);
+function sendTerminal(text) {
+  const session=activeSession();
+  if (!session || !sessionLive(session) || session.pollPaused || !sensitiveEnabled() || state.busy || !text) return;
+  if (text.length>65536 || session.queued+text.length>65536) {
+  session.clientError="Input limit: 64K characters including queued input. Split your paste and wait for it to finish.";renderSessions();return;
+  }
+  session.queued+=text.length;
+  const id=session.id;
+  session.sending=session.sending.then(async()=>{
+    try {
+      for (const chunk of terminalChunks(text)) {
+        const current=state.sessions.get(id);
+        if (!current || current.pollPaused || !sessionLive(current)) throw new Error("Session stopped or polling paused; remaining input was not sent.");
+        const data=await localApi({op:"session_input",id,text:chunk});
+        if (state.sessions.has(id)) acceptSession(data,{clientError:""});
+      }
+    } catch(error) {
+      const current=state.sessions.get(id);
+      if (current) {current.clientError=`Input failed: ${error.message}. Input is not retried (it may already have reached the process).`;current.pollPaused=true;renderSessions();}
+    } finally {
+      const current=state.sessions.get(id);if(current)current.queued=Math.max(0,current.queued-text.length);
+    }
+  });
+}
+function terminalChunks(text) {
+  const chunks=[];let chunk="";
+  for (const character of text) {
+    if (chunk.length+character.length>4096) {chunks.push(chunk);chunk="";}
+    chunk+=character;
+  }
+  if (chunk) chunks.push(chunk);
+  return chunks;
+}
+function terminalKey(event) {
+  if (event.metaKey || event.isComposing) return null;
+  const key=event.key;
+  if (event.ctrlKey && key.toLowerCase()==="v") return null;
+  if (event.ctrlKey && event.shiftKey && key.toLowerCase()==="c") return null;
+  if (event.ctrlKey && key.length===1) {
+    const code=key.toUpperCase().charCodeAt(0);
+    if (code>=64 && code<=95) return String.fromCharCode(code-64);
+    if (key===" ") return "\x00";
+    if (key==="?") return "\x7f";
+  }
+  const modifiers=1+(event.shiftKey?1:0)+(event.altKey?2:0)+(event.ctrlKey?4:0);
+  const final={ArrowUp:"A",ArrowDown:"B",ArrowRight:"C",ArrowLeft:"D",Home:"H",End:"F"}[key];
+  if (final) return modifiers===1?`\x1b${activeSession()?.application_cursor?"O":"["}${final}`:`\x1b[1;${modifiers}${final}`;
+  const tilde={Insert:2,Delete:3,PageUp:5,PageDown:6,F5:15,F6:17,F7:18,F8:19,F9:20,F10:21,F11:23,F12:24}[key];
+  if (tilde) return `\x1b[${tilde}${modifiers===1?"":`;${modifiers}`}~`;
+  const f={F1:"P",F2:"Q",F3:"R",F4:"S"}[key];
+  if (f) return modifiers===1?`\x1bO${f}`:`\x1b[1;${modifiers}${f}`;
+  if (key==="Tab") return event.shiftKey?"\x1b[Z":"\t";
+  const control={Enter:"\r",Backspace:"\x7f",Escape:"\x1b"}[key];
+  if (control) return (event.altKey?"\x1b":"")+control;
+  if (!event.ctrlKey && Array.from(key).length===1) return (event.altKey?"\x1b":"")+key;
+  return null;
+}
+$("session-screen").addEventListener("keydown",event=>{
+  const text=terminalKey(event);
+  if (text!==null) {event.preventDefault();event.stopPropagation();sendTerminal(text);}
+});
+$("session-screen").addEventListener("paste",event=>{
+  event.preventDefault();event.stopPropagation();sendTerminal(event.clipboardData?.getData("text/plain")||"");
+});
+$("session-screen").addEventListener("compositionend",event=>sendTerminal(event.data));
+$("session-send").addEventListener("submit",event=>{
+  event.preventDefault();
+  const session=activeSession();if (!session || $("session-send-button").disabled) return;
+  const text=$("session-input").value.replace(/\r?\n/g,"\r")+"\r";
+  if (text.length>65536 || session.queued+text.length>65536) {sendTerminal(text);return;}
+  sendTerminal(text);$("session-input").value="";
+});
+$("session-interrupt").addEventListener("click",()=>sendTerminal("\x03"));
+function scrollTerminal(lines) {
+  const session=activeSession();if (!session || session.pollPaused) return;
+  return perform("Reading terminal scrollback…",async()=>{
+    const data=await localApi({op:"session_scroll",id:session.id,lines});acceptSession(data);
+  });
+}
+$("session-scroll-up").addEventListener("click",()=>scrollTerminal(Math.min(500,(activeSession()?.scrollback||0)+100)));
+$("session-live").addEventListener("click",()=>scrollTerminal(0));
+$("session-resize").addEventListener("click",()=>perform("Resizing terminal…",async()=>{
+  const session=activeSession();if (!session || !sensitiveEnabled()) return;
+  if (!$("session-cols").reportValidity() || !$("session-rows").reportValidity()) return;
+  const cols=Number($("session-cols").value),rows=Number($("session-rows").value);
+  const data=await localApi({op:"session_resize",id:session.id,cols,rows});acceptSession(data);
+}));
+$("session-close").addEventListener("click",()=>{
+  const session=activeSession();if (!session || !sensitiveEnabled() || state.busy) return;
+  reviewOperation({expected:"RUN",execute:async confirmation=>{
+    const data=await localApi({op:"session_close",id:session.id},confirmation);
+    if (data.type!=="mutated") throw new Error("Unexpected close response. Inspect the server session list before retrying.");
+    state.sessions.delete(session.id);state.activeSession=state.sessions.keys().next().value||null;
+    renderSessions();notice(data.text);
+  }},"Close terminal session","Stops this managed process / port-forward. Utility Pods are not deleted; delete them explicitly.",session.title||session.id,session.origin||"Managed session");
+});
+$("session-unmonitor").addEventListener("click",()=>{
+  const session=activeSession();if (!session || state.busy) return;
+  reviewOperation({expected:"RUN",uiOnly:true,execute:async()=>{
+    state.sessions.delete(session.id);state.activeSession=state.sessions.keys().next().value||null;renderSessions();
+    notice("Stopped monitoring only. The process may remain until its ~45-second lease expires, or while another pane monitors it. No process-close request was sent.");
+  }},"Stop monitoring this session","Stops this pane's heartbeat, not the process. Close session instead to terminate it. Disconnected leases expire after about 45 seconds unless another pane keeps them alive.",session.title||session.id,session.origin||"Managed session");
+});
+
+const standalonePane=new URLSearchParams(window.location.search).get("pane")==="1";
+$("split-open").hidden=standalonePane;
+if (standalonePane) document.querySelector(".brand").href="/?pane=1";
+$("split-open").addEventListener("click",()=>{
+  if (standalonePane || state.busy) return;
+  if (state.sessions.size) {notice("Close monitored terminal sessions before entering split mode; each new pane has its own leases.",true);return;}
+  state.split=true;
+  $("split-panes").replaceChildren();
+  for (const name of ["Left","Right"]) {
+    const frame=element("iframe");frame.src="/?pane=1";frame.title=`${name} independent cluster workspace`;
+    $("split-panes").append(frame);
+  }
+  $("split-workspaces").hidden=false;document.body.classList.add("split-mode");
+});
+$("split-close").addEventListener("click",()=>{
+  reviewOperation({expected:"RUN",uiOnly:true,execute:async()=>{
+    $("split-panes").replaceChildren();$("split-workspaces").hidden=true;
+    document.body.classList.remove("split-mode");state.split=false;render();
+    notice("Split panes disconnected. Any remaining pane sessions expire when their leases are cleaned up; no sessions are relaunched.");
+  }},"Disconnect split workspaces","Close pane sessions first if needed. Removing the panes disconnects them; their terminal processes may remain until the server's ~45-second lease cleanup. The original single workspace is preserved.","Both independent panes","Browser workspaces");
+});
+
 render();
 void refresh();

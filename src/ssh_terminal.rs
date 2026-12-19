@@ -16,6 +16,7 @@ use portable_pty::{Child, MasterPty, PtySize};
 use crate::ssh::Plan;
 
 pub enum Origin {
+    Editor(std::path::PathBuf),
     Ssh(Plan),
     Local(crate::backend::Target),
     Kubernetes(crate::sessions::Plan),
@@ -24,6 +25,7 @@ pub enum Origin {
 impl Origin {
     pub fn context(&self) -> &str {
         match self {
+            Self::Editor(_) => "local repository",
             Self::Ssh(plan) => &plan.context,
             Self::Local(target) => &target.context,
             Self::Kubernetes(plan) => &plan.target.context,
@@ -32,6 +34,7 @@ impl Origin {
 
     pub fn title(&self) -> String {
         match self {
+            Self::Editor(path) => format!("EDITOR {}", path.display()),
             Self::Ssh(plan) => format!(
                 "{} {} · {} · {}{}",
                 self.label(),
@@ -54,6 +57,7 @@ impl Origin {
 
     pub fn label(&self) -> &str {
         match self {
+            Self::Editor(_) => "EDITOR",
             Self::Ssh(plan) if plan.remote_command.is_some() => "SSH CMD",
             Self::Ssh(plan) if plan.manual_target => "SSH IP",
             Self::Ssh(_) => "SSH",
@@ -89,6 +93,42 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn editor(
+        path: std::path::PathBuf,
+        directory: &std::path::Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
+        let words = crate::editor_words(std::env::var("EDITOR"))?;
+        let (program, args) = words.split_first().context("EDITOR is empty")?;
+        let mut command = portable_pty::CommandBuilder::new(program);
+        command.args(args);
+        command.arg("--");
+        command.arg(&path);
+        command.cwd(directory);
+        command.env("TERM", "xterm-256color");
+        Self::spawn(Origin::Editor(path), command, None, cols, rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Result<Self> {
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '\\033[31mfixture ready\\033[0m\\n'; read value; printf '%s\\n' \"$value\"",
+        ]);
+        Self::spawn(
+            Origin::Local(crate::backend::Target {
+                context: "fixture".into(),
+                namespace: Some("default".into()),
+            }),
+            command,
+            None,
+            80,
+            24,
+        )
+    }
+
     pub fn kubernetes(
         plan: crate::sessions::Plan,
         kubeconfig: Option<&std::path::Path>,
@@ -384,7 +424,7 @@ impl Session {
             self.master
                 .resize(size(cols, rows))
                 .context("Cannot resize terminal")?;
-            self.parser.set_size(rows.max(1), cols.max(1));
+            self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
         }
         Ok(())
     }
@@ -404,6 +444,19 @@ impl Session {
             .context("Terminal input is busy or closed; wait before typing again")
     }
 
+    pub fn write_input(&self, bytes: Vec<u8>) -> Result<()> {
+        anyhow::ensure!(self.exit_code.is_none(), "Terminal process has exited");
+        anyhow::ensure!(
+            !bytes.is_empty() && bytes.len() <= 16 * 1024,
+            "Terminal input must contain 1 to 16384 bytes"
+        );
+        self.input
+            .as_ref()
+            .context("Terminal input is closed")?
+            .try_send(bytes)
+            .context("Terminal input is busy or closed; wait before sending again")
+    }
+
     pub fn shutdown(&mut self) -> Result<()> {
         self.input.take();
         self.output.take();
@@ -419,7 +472,9 @@ impl Session {
             .flatten()
             .filter(|group| {
                 *group > 0 && nix::unistd::Pid::from_raw(*group) != nix::unistd::getpgrp()
-            }) {
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            {
                 match nix::sys::signal::killpg(
                     nix::unistd::Pid::from_raw(group),
                     nix::sys::signal::Signal::SIGKILL,

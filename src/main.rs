@@ -14,6 +14,7 @@ mod events;
 mod info;
 mod inspector;
 mod links;
+mod local;
 mod metrics;
 mod model;
 mod network;
@@ -56,6 +57,9 @@ struct Cli {
     /// Noninteractive command output
     #[arg(short = 'o', long, global = true, value_enum, default_value_t = commands::Output::Table)]
     output: commands::Output,
+    /// Opt in to explicitly confirmed CLI/web writes, Git actions and terminal sessions
+    #[arg(long, global = true)]
+    allow_sensitive: bool,
     /// Optional node compute-price configuration (costs.json by default)
     #[arg(long, global = true)]
     costs_config: Option<PathBuf>,
@@ -66,7 +70,7 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["web", "demo"])]
     repos: bool,
     /// Folder containing local Git repositories (defaults to the working directory)
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, global = true)]
     repos_dir: Option<PathBuf>,
     /// Kubeconfig file (otherwise kubectl uses KUBECONFIG / ~/.kube/config)
     #[arg(long, global = true)]
@@ -93,10 +97,10 @@ struct Cli {
     #[arg(long, default_value_t = 7878, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
     /// SSH route JSON override (default: ~/.config/kube-commander/ssh.json or XDG_CONFIG_HOME)
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, global = true)]
     ssh_config: Option<PathBuf>,
     /// Personal and context-specific browser links (default: ~/.config/kube-commander/links.json)
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, global = true)]
     links_config: Option<PathBuf>,
     /// Resource/metric columns and sorting (default: ~/.config/kube-commander/views.yaml)
     #[arg(long, global = true)]
@@ -235,11 +239,19 @@ fn main() -> Result<()> {
                 views: views_config,
                 costs,
                 prometheus,
+                allow_sensitive: cli.allow_sensitive,
+                repos_dir: cli.repos_dir.unwrap_or(std::env::current_dir()?),
+                ssh: ssh_config,
+                links: links_config,
             },
         );
     }
     if cli.web {
         return tokio::runtime::Runtime::new()?.block_on(web::serve(web::Options {
+            allow_sensitive: cli.allow_sensitive,
+            repos_dir: cli.repos_dir.unwrap_or(std::env::current_dir()?),
+            ssh: ssh_config,
+            links: links_config,
             kubeconfig: cli.kubeconfig,
             context: cli.context,
             namespace: cli.namespace,
