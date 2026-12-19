@@ -194,12 +194,14 @@ impl Plan {
                     serde_json::json!({"apiVersion":"v1","kind":"Pod","spec":{
                         "automountServiceAccountToken":false,
                         "activeDeadlineSeconds":3600,
+                        "securityContext":{"seccompProfile":{"type":"RuntimeDefault"}},
                         "containers":[{
                             "name":self.name,
                             "image":image,
                             "stdin":true,
                             "tty":true,
                             "command":["/bin/sh","-i"],
+                            "securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
                             "resources":{
                                 "requests":{"cpu":"10m","memory":"16Mi"},
                                 "limits":{"cpu":"250m","memory":"128Mi"}
@@ -369,7 +371,10 @@ impl Editor {
                     target.namespace.clone().unwrap_or_else(|| "default".into()),
                 ),
                 Field::text("New pod name", format!("utility-{}", rand::random::<u32>())),
-                Field::text("Image (BusyBox has wget, not curl)", "busybox:1.37".into()),
+                Field::text(
+                    "Image (F2: BusyBox / Netshoot presets)",
+                    "busybox:1.37".into(),
+                ),
                 Field::text("Type RUN to create this pod", String::new()),
             ],
             selected: 0,
@@ -396,7 +401,11 @@ impl Editor {
                 "Bind only to 127.0.0.1. Service targets require a selector and a TCP Service port. An occupied local port is an error, never replaced."
             }
             Mode::Utility => {
-                "Creates a pod with /bin/sh. BusyBox includes wget/nslookup, not curl. No service-account token; resource limits and a 1h runtime limit. exit requests deletion; interrupted cleanup may leave the pod. Use an approved image."
+                if self.fields[2].value == crate::utility::Preset::Netshoot.image() {
+                    "Netshoot: curl, dig, openssl, ip, ss; packet capture/raw sockets may be denied. Needs pods create/delete and pods/attach. No token or extra capabilities; 1h runtime limit. exit requests cleanup, interruption may leave the pod. F2 changes preset; image remains editable."
+                } else {
+                    "BusyBox: sh, wget, nslookup; no curl. Needs pods create/delete and pods/attach. No token or extra capabilities; 1h runtime limit. exit requests cleanup, interruption may leave the pod. F2 selects Netshoot; use an approved image."
+                }
             }
         }
     }
@@ -407,6 +416,15 @@ impl Editor {
 
     pub fn key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::F(2) if self.is_utility() => {
+                self.fields[2].value =
+                    if self.fields[2].value == crate::utility::Preset::Busybox.image() {
+                        crate::utility::Preset::Netshoot.image()
+                    } else {
+                        crate::utility::Preset::Busybox.image()
+                    }
+                    .into()
+            }
             KeyCode::Tab | KeyCode::Down => self.selected = (self.selected + 1) % self.fields.len(),
             KeyCode::BackTab | KeyCode::Up => {
                 self.selected = (self.selected + self.fields.len() - 1) % self.fields.len()

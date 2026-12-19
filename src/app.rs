@@ -15,9 +15,31 @@ pub enum View {
     Resources,
     Metrics,
     Repos,
+    Events,
+    Rbac,
+}
+
+#[derive(Clone, Copy)]
+pub enum FormAction {
+    Events,
+    Rbac,
+    Sort,
+    Diagnostics,
+    Export,
+}
+
+pub struct Form {
+    pub action: FormAction,
+    pub title: String,
+    pub fields: Vec<(&'static str, String)>,
+    pub selected: usize,
+    pub error: String,
+    pub preview: String,
+    pub scroll: u16,
 }
 
 pub enum Modal {
+    Form(Form),
     Themes {
         selected: usize,
         original: crate::theme::Theme,
@@ -135,6 +157,15 @@ pub struct ClipboardNotice {
 }
 
 pub struct App {
+    pub preferences: crate::preferences::Preferences,
+    pub preferences_path: Option<std::path::PathBuf>,
+    pub views_path: Option<std::path::PathBuf>,
+    pub inspector_percent: u16,
+    pub costs: crate::cost::Config,
+    pub events_filter: crate::events::Filter,
+    pub rbac_subject: crate::rbac::Subject,
+    pub diagnostic_preview: Option<Box<crate::diagnostics::Bundle>>,
+    pub dashboard_selected: Option<usize>,
     pub theme: crate::theme::Theme,
     pub command_log: crate::command_log::Log,
     pub show_command_log: bool,
@@ -206,6 +237,255 @@ pub struct App {
     worker: Option<Worker>,
 }
 
+impl App {
+    pub fn view_key(&self) -> String {
+        match self.view {
+            View::Metrics => {
+                ["metrics/nodes", "metrics/namespaces", "metrics/pods"][self.metric_group].into()
+            }
+            View::Events => "events".into(),
+            View::Rbac => "rbac".into(),
+            _ if self.kind == Kind::Custom => format!(
+                "{}/{}/{}",
+                self.custom_type.group, self.custom_type.version, self.custom_type.plural
+            ),
+            _ => self.kind.resource().into(),
+        }
+    }
+    pub fn configured_view(&self) -> Option<&crate::views::View> {
+        match self.view {
+            View::Metrics => self.views_config.metrics(self.metric_group),
+            View::Events => self.views_config.named("events"),
+            View::Rbac => self.views_config.named("rbac"),
+            _ => self.views_config.resource(self.kind, &self.custom_type),
+        }
+    }
+    fn sort_current_rows(&mut self) {
+        let identity = self.current().map(|row| row.uid.clone());
+        let view = self.configured_view().cloned();
+        let key = self.view_key();
+        crate::views::sort_resources(
+            view.as_ref(),
+            &mut self.rows,
+            self.preferences.sorts.get(&key),
+        );
+        if let Some(uid) = identity {
+            self.selected = self
+                .visible()
+                .iter()
+                .position(|r| r.uid == uid)
+                .unwrap_or(0);
+        }
+    }
+    pub fn save_preferences(&mut self) {
+        self.preferences.theme = Some(self.theme);
+        self.preferences.views = self.views_config.clone();
+        self.preferences.inspector_raw = self.inspector_raw;
+        self.preferences.inspector_percent = Some(self.inspector_percent);
+        self.preferences.show_command_log = self.show_command_log;
+        if let Some(path) = &self.preferences_path
+            && let Err(error) = self.preferences.save(path)
+        {
+            self.warning = format!("{error:#}");
+            self.status = "UI changed but preferences could not be saved · ! details".into();
+        }
+    }
+    fn open_form(&mut self, action: FormAction) {
+        let fields = match action {
+            FormAction::Events => vec![
+                (
+                    "Type (empty / Normal / Warning)",
+                    self.events_filter.event_type.clone().unwrap_or_default(),
+                ),
+                (
+                    "Resource (kind/name substring)",
+                    self.events_filter.resource.clone().unwrap_or_default(),
+                ),
+                (
+                    "Reason (substring)",
+                    self.events_filter.reason.clone().unwrap_or_default(),
+                ),
+                (
+                    "Since seconds (empty = all)",
+                    self.events_filter
+                        .since_seconds
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                ),
+            ],
+            FormAction::Rbac => vec![
+                (
+                    "Kind (User / Group / ServiceAccount)",
+                    self.rbac_subject.kind.clone(),
+                ),
+                ("Subject name", self.rbac_subject.name.clone()),
+                (
+                    "Subject namespace (ServiceAccount)",
+                    self.rbac_subject.namespace.clone().unwrap_or_default(),
+                ),
+                (
+                    "Groups (comma-separated; never inferred)",
+                    self.rbac_subject.groups.join(","),
+                ),
+            ],
+            FormAction::Sort => {
+                if !matches!(
+                    self.view,
+                    View::Resources | View::Events | View::Rbac | View::Metrics
+                ) {
+                    self.status = "Choose a resource list before configuring column sorting".into();
+                    return;
+                }
+                let sort = self.preferences.sorts.get(&self.view_key()).cloned();
+                vec![
+                    (
+                        "Column header",
+                        sort.as_ref().map(|s| s.column.clone()).unwrap_or_else(|| {
+                            if self.view == View::Metrics {
+                                "CPU cores".into()
+                            } else {
+                                "NAME".into()
+                            }
+                        }),
+                    ),
+                    (
+                        "Direction (asc / desc)",
+                        if sort.is_some_and(|s| s.descending) {
+                            "desc".into()
+                        } else {
+                            "asc".into()
+                        },
+                    ),
+                ]
+            }
+            FormAction::Diagnostics => vec![(
+                "Selected (comma-separated)",
+                "info,overview,resources".into(),
+            )],
+            FormAction::Export => return,
+        };
+        let title = match action {
+            FormAction::Events => "EVENT FILTERS · namespace: n",
+            FormAction::Rbac => "RBAC SUBJECT · RBAC grants only",
+            FormAction::Sort => "COLUMN SORT · numeric aware",
+            FormAction::Diagnostics => "SELECT DIAGNOSTICS · redacted preview",
+            FormAction::Export => "",
+        };
+        self.modal = Some(Modal::Form(Form {
+            action,
+            title: title.into(),
+            fields,
+            selected: 0,
+            error: String::new(),
+            preview: if matches!(action, FormAction::Diagnostics) {
+                "Available: info, overview, resources, events, rbac, config, metrics.\nNo kubeconfig contents or logs are exported. RBAC requires a selected subject.\nReview the redacted preview before writing a new local JSON file.".into()
+            } else {
+                String::new()
+            },
+            scroll: 0,
+        }));
+    }
+    fn apply_form(&mut self, form: &Form) -> Result<()> {
+        let value = |i: usize| form.fields[i].1.trim();
+        let optional = |i| (!value(i).is_empty()).then(|| value(i).to_owned());
+        match form.action {
+            FormAction::Events => {
+                let filter = crate::events::Filter {
+                    event_type: optional(0),
+                    resource: optional(1),
+                    reason: optional(2),
+                    since_seconds: optional(3)
+                        .map(|s| s.parse())
+                        .transpose()
+                        .context("Since must be seconds")?,
+                };
+                filter.validate()?;
+                self.events_filter = filter;
+                self.refresh();
+            }
+            FormAction::Rbac => {
+                let subject = crate::rbac::Subject {
+                    kind: value(0).into(),
+                    name: value(1).into(),
+                    namespace: optional(2),
+                    groups: value(3)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                };
+                subject.validate()?;
+                self.rbac_subject = subject;
+                self.refresh();
+            }
+            FormAction::Sort => {
+                ensure!(
+                    matches!(value(1), "asc" | "desc"),
+                    "Direction must be asc or desc"
+                );
+                ensure!(
+                    self.configured_view()
+                        .is_some_and(|v| v.columns.iter().any(|c| c.header() == value(0)))
+                        || (if self.view == View::Metrics {
+                            crate::views::default_usage_column(value(0))
+                        } else {
+                            crate::views::default_column(value(0))
+                        })
+                        .is_some(),
+                    "Unknown column header"
+                );
+                self.preferences.sorts.insert(
+                    self.view_key(),
+                    crate::views::Sort {
+                        column: value(0).into(),
+                        descending: value(1) == "desc",
+                    },
+                );
+                self.sort_current_rows();
+                self.save_preferences();
+            }
+            FormAction::Diagnostics => {
+                let selected = value(0)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                self.dispatch(
+                    Request::Diagnostics {
+                        target: self.target.clone(),
+                        selected,
+                        kind: if self.kind == Kind::Custom || self.kind == Kind::Network {
+                            Kind::Nodes
+                        } else {
+                            self.kind
+                        },
+                        subject: (!self.rbac_subject.name.is_empty())
+                            .then(|| self.rbac_subject.clone()),
+                    },
+                    "Collecting selected diagnostics…",
+                );
+            }
+            FormAction::Export => {
+                ensure!(value(1) == "EXPORT", "Review preview, then type EXPORT");
+                crate::diagnostics::write_bundle(
+                    self.diagnostic_preview
+                        .as_deref()
+                        .context("No diagnostic preview")?,
+                    std::path::Path::new(value(0)),
+                )?;
+                self.status = format!(
+                    "Diagnostic bundle saved locally to {} · nothing shared",
+                    value(0)
+                );
+                self.diagnostic_preview = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct CachedResources {
     target: Target,
     kind: Kind,
@@ -222,6 +502,20 @@ impl App {
             .map(|worker| worker.command_log.clone())
             .unwrap_or_default();
         Self {
+            preferences: crate::preferences::Preferences::default(),
+            preferences_path: None,
+            views_path: None,
+            inspector_percent: 42,
+            costs: crate::cost::Config::default(),
+            events_filter: crate::events::Filter::default(),
+            rbac_subject: crate::rbac::Subject {
+                kind: "User".into(),
+                name: if demo { "alice".into() } else { String::new() },
+                namespace: None,
+                groups: vec![],
+            },
+            diagnostic_preview: None,
+            dashboard_selected: None,
             theme: crate::theme::Theme::default(),
             command_log,
             show_command_log: false,
@@ -328,7 +622,10 @@ impl App {
     }
 
     pub fn current(&self) -> Option<&Resource> {
-        if !matches!(self.view, View::Resources | View::Repos) {
+        if !matches!(
+            self.view,
+            View::Resources | View::Repos | View::Events | View::Rbac
+        ) {
             return None;
         }
         self.visible().get(self.selected).copied()
@@ -353,7 +650,7 @@ impl App {
     fn selection_len(&self) -> usize {
         match self.view {
             View::Overview => self.warning_groups().len(),
-            View::Resources | View::Repos => self.visible().len(),
+            View::Resources | View::Repos | View::Events | View::Rbac => self.visible().len(),
             View::Metrics => self
                 .metrics
                 .as_ref()
@@ -636,6 +933,30 @@ impl App {
                     self.warning = reply.warnings.join("\n");
                 }
                 match reply.response {
+                    Response::Rbac(inventory) => {
+                        let mut warnings = reply.warnings;
+                        warnings.extend(inventory.warnings);
+                        self.warning = warnings.join("\n");
+                        self.complete_rows(inventory.rows, false);
+                        self.status = "RBAC grants · F subject/groups · ! limitations and missing sources · Enter full rules".into();
+                    }
+                    Response::Diagnostics(bundle) => {
+                        self.diagnostic_preview = Some(bundle.clone());
+                        self.modal = Some(Modal::Form(Form {
+                            action: FormAction::Export,
+                            title: "DIAGNOSTIC PREVIEW · local JSON only".into(),
+                            fields: vec![
+                                ("New file path", "kube-commander-diagnostics.json".into()),
+                                ("Type EXPORT after reviewing", String::new()),
+                            ],
+                            selected: 0,
+                            error: String::new(),
+                            preview: serde_json::to_string_pretty(&bundle)
+                                .expect("Diagnostic JSON"),
+                            scroll: 0,
+                        }));
+                        self.status = "Redacted preview ready · review before local export · never automatically shared".into();
+                    }
                     Response::RepoRows(rows, detail) => {
                         self.complete_rows(rows, false);
                         self.repo_details = detail;
@@ -973,6 +1294,14 @@ impl App {
             self.start(None);
         } else {
             let request = match self.view {
+                View::Events => Request::Events {
+                    target: self.target.clone(),
+                    filter: self.events_filter.clone(),
+                },
+                View::Rbac => Request::Rbac {
+                    target: self.target.clone(),
+                    subject: self.rbac_subject.clone(),
+                },
                 View::Overview => Request::Overview {
                     target: self.target.clone(),
                 },
@@ -1014,6 +1343,10 @@ impl App {
             .take()
             .or_else(|| self.current().map(|resource| resource.uid.clone()));
         self.rows = rows;
+        if self.view == View::Resources && self.kind == Kind::Nodes {
+            self.costs.apply(&mut self.rows);
+        }
+        self.sort_current_rows();
         self.rows_partial = partial;
         self.rows_loaded = !partial;
         self.rows_updated = Instant::now();
@@ -1094,6 +1427,8 @@ impl App {
 
     pub fn tab_index(&self) -> usize {
         match self.view {
+            View::Events => 11,
+            View::Rbac => 12,
             View::Overview => 0,
             View::Resources if self.kind == Kind::ResourceQuotas => 6,
             View::Resources if self.kind == Kind::Argo => 7,
@@ -1106,6 +1441,49 @@ impl App {
     }
 
     fn select_tab(&mut self, index: usize) {
+        if index == 11 || index == 12 {
+            if self.busy {
+                return;
+            }
+            self.cache_current_resources();
+            self.view = if index == 11 {
+                View::Events
+            } else {
+                View::Rbac
+            };
+            self.kind = Kind::Custom;
+            self.custom_type = crate::custom::Type {
+                group: if index == 11 {
+                    String::new()
+                } else {
+                    "rbac.authorization.k8s.io".into()
+                },
+                version: "v1".into(),
+                plural: if index == 11 {
+                    "events".into()
+                } else {
+                    "rolebindings".into()
+                },
+                kind: if index == 11 {
+                    "Event".into()
+                } else {
+                    "RBACGrant".into()
+                },
+                namespaced: true,
+            };
+            self.rows.clear();
+            self.rows_loaded = false;
+            self.selected = 0;
+            self.filter.clear();
+            self.inspector_focused = false;
+            self.details_scroll = 0;
+            if index == 12 && self.rbac_subject.name.is_empty() {
+                self.open_form(FormAction::Rbac);
+            } else {
+                self.refresh();
+            }
+            return;
+        }
         if index == 10 {
             self.open_repos();
             return;
@@ -1172,6 +1550,13 @@ impl App {
     }
 
     fn select_namespace(&mut self, namespace: Option<String>) {
+        if matches!(self.view, View::Events | View::Rbac) {
+            self.target.namespace = namespace;
+            self.rows.clear();
+            self.selected = 0;
+            self.refresh();
+            return;
+        }
         self.cache_current_resources();
         self.target.namespace = namespace;
         self.overview = None;
@@ -1786,6 +2171,13 @@ impl App {
         if self.busy {
             return;
         }
+        if matches!(self.view, View::Events | View::Rbac) {
+            self.modal = Some(Modal::Actions {
+                items: vec![("Inspect JSON (read-only)".into(), QuickAction::Json)],
+                selected: 0,
+            });
+            return;
+        }
         if self.current().is_none() {
             self.modal = Some(Modal::Actions {
                 items: vec![("Create utility pod (BusyBox)…".into(), QuickAction::Utility)],
@@ -1985,7 +2377,9 @@ impl App {
         if self.busy
             && matches!(
                 key.code,
-                KeyCode::Char('0'..='9' | 'c' | 'n' | 'a' | 'f') | KeyCode::Tab | KeyCode::BackTab
+                KeyCode::Char('0'..='9' | 'c' | 'n' | 'a' | 'f' | 'E' | 'B')
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
             )
         {
             if !self.cancelling
@@ -2014,8 +2408,47 @@ impl App {
             return;
         }
         match key.code {
+            KeyCode::Char('E') if !self.busy => self.select_tab(11),
+            KeyCode::Char('B') if !self.busy => self.select_tab(12),
+            KeyCode::Char('F') if !self.busy && matches!(self.view, View::Events | View::Rbac) => {
+                self.open_form(if self.view == View::Events {
+                    FormAction::Events
+                } else {
+                    FormAction::Rbac
+                })
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) && !self.busy => {
+                match crate::views::Config::load(self.views_path.as_deref()) {
+                    Ok(config) => {
+                        self.views_config = config;
+                        self.sort_current_rows();
+                        self.status =
+                            "Views reloaded · current rows and previous selection preserved".into();
+                        self.save_preferences();
+                    }
+                    Err(error) => {
+                        self.warning = format!("{error:#}");
+                        self.status =
+                            "Views reload failed · previous configuration retained · ! details"
+                                .into();
+                    }
+                }
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) && !self.busy => {
+                self.open_form(FormAction::Sort)
+            }
+            KeyCode::Char('D') if !self.busy => self.open_form(FormAction::Diagnostics),
+            KeyCode::Char('+') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.inspector_percent = (self.inspector_percent + 5).min(80);
+                self.save_preferences();
+            }
+            KeyCode::Char('-') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.inspector_percent = self.inspector_percent.saturating_sub(5).max(20);
+                self.save_preferences();
+            }
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.show_command_log = !self.show_command_log;
+                self.save_preferences();
             }
             KeyCode::Char('L') => self.open_links(),
             KeyCode::Char('T') => {
@@ -2103,11 +2536,22 @@ impl App {
             {
                 self.browse_custom()
             }
-            KeyCode::Right if self.view == View::Resources => self.inspector_focused = true,
-            KeyCode::Char('v') if self.view == View::Resources => {
+            KeyCode::Right if self.view == View::Overview => {
+                self.dashboard_selected = Some(self.dashboard_selected.map_or(0, |n| (n + 1) % 3))
+            }
+            KeyCode::Left if self.view == View::Overview => {
+                self.dashboard_selected = Some(self.dashboard_selected.map_or(2, |n| (n + 2) % 3))
+            }
+            KeyCode::Right if matches!(self.view, View::Resources | View::Events | View::Rbac) => {
+                self.inspector_focused = true
+            }
+            KeyCode::Char('v')
+                if matches!(self.view, View::Resources | View::Events | View::Rbac) =>
+            {
                 self.inspector_relations = false;
                 self.inspector_raw = !self.inspector_raw;
                 self.details_scroll = 0;
+                self.save_preferences();
             }
             KeyCode::Char('o') if self.view == View::Resources && !self.busy => {
                 if let Some(resource) = self.current().cloned() {
@@ -2154,7 +2598,7 @@ impl App {
                 self.open_ssh_command()
             }
             KeyCode::Left => self.inspector_focused = false,
-            KeyCode::F(6) if self.view == View::Resources => {
+            KeyCode::F(6) if matches!(self.view, View::Resources | View::Events | View::Rbac) => {
                 self.inspector_focused = !self.inspector_focused
             }
             KeyCode::Down | KeyCode::Char('j') if self.inspector_focused => {
@@ -2164,9 +2608,13 @@ impl App {
                 self.details_scroll = self.details_scroll.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
+                self.dashboard_selected = None;
                 self.selected = (self.selected + 1).min(self.selection_len().saturating_sub(1));
             }
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.dashboard_selected = None;
+                self.selected = self.selected.saturating_sub(1);
+            }
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
             KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.selection_len().saturating_sub(1)
@@ -2180,8 +2628,8 @@ impl App {
             }
             KeyCode::Char(ch @ '1'..='9') => self.select_tab((ch as u8 - b'1') as usize),
             KeyCode::Char('0') => self.select_tab(9),
-            KeyCode::Tab => self.select_tab((self.tab_index() + 1) % 11),
-            KeyCode::BackTab => self.select_tab((self.tab_index() + 10) % 11),
+            KeyCode::Tab => self.select_tab((self.tab_index() + 1) % 13),
+            KeyCode::BackTab => self.select_tab((self.tab_index() + 12) % 13),
             KeyCode::Char('i') if self.view == View::Resources && self.kind == Kind::Network => {
                 self.modal = Some(Modal::Text {
                     title: "Network API discovery and scope".into(),
@@ -2206,7 +2654,20 @@ impl App {
                 self.selected = 0;
             }
             KeyCode::Char('s') if self.view == View::Metrics => {
+                self.preferences.sorts.remove(&self.view_key());
                 self.metric_sort_memory = !self.metric_sort_memory;
+                self.preferences.sorts.insert(
+                    self.view_key(),
+                    crate::views::Sort {
+                        column: if self.metric_sort_memory {
+                            "RAM MiB".into()
+                        } else {
+                            "CPU cores".into()
+                        },
+                        descending: true,
+                    },
+                );
+                self.save_preferences();
                 self.selected = 0;
             }
             KeyCode::Char('[') if self.view == View::Metrics => {
@@ -2276,6 +2737,16 @@ impl App {
                         scroll: 0,
                     });
                 }
+            }
+            KeyCode::Enter
+                if self.view == View::Overview
+                    && self.dashboard_selected.is_some()
+                    && !self.busy =>
+            {
+                self.switch_kind(
+                    [Kind::Nodes, Kind::Pods, Kind::Deployments]
+                        [self.dashboard_selected.unwrap_or(0)],
+                );
             }
             KeyCode::Enter if self.view == View::Overview => {
                 if let Some(group) = self.warning_groups().get(self.selected) {
@@ -2372,6 +2843,40 @@ impl App {
             return;
         }
         match &mut modal {
+            Modal::Form(form) => {
+                if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match self.apply_form(form) {
+                        Ok(()) => return,
+                        Err(error) => form.error = format!("{error:#}"),
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Tab | KeyCode::Down => {
+                            form.selected = (form.selected + 1) % form.fields.len()
+                        }
+                        KeyCode::BackTab | KeyCode::Up => {
+                            form.selected =
+                                (form.selected + form.fields.len() - 1) % form.fields.len()
+                        }
+                        KeyCode::PageDown => form.scroll = form.scroll.saturating_add(10),
+                        KeyCode::PageUp => form.scroll = form.scroll.saturating_sub(10),
+                        KeyCode::Backspace => {
+                            form.fields[form.selected].1.pop();
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            form.fields[form.selected].1.clear()
+                        }
+                        KeyCode::Char(ch)
+                            if !ch.is_control()
+                                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && form.fields[form.selected].1.len() < 1024 =>
+                        {
+                            form.fields[form.selected].1.push(ch)
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Modal::Themes { selected, .. } => {
                 match key.code {
                     KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
@@ -2381,7 +2886,10 @@ impl App {
                     KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
                         *selected = (*selected + 1) % crate::theme::Theme::ALL.len();
                     }
-                    KeyCode::Enter => return,
+                    KeyCode::Enter => {
+                        self.save_preferences();
+                        return;
+                    }
                     _ => {}
                 }
                 self.theme = crate::theme::Theme::ALL[*selected];
@@ -2962,7 +3470,13 @@ impl App {
 const HELP: &str = "\
 NAVIGATION
   1 / 6            Overview / Metrics
-  Overview         Arrows select warning groups; Enter detail; F3 full snapshot
+  Overview         Left/Right health card, Enter resource list; Up/Down warnings
+  Shift+E / B      Events browser / RBAC authorization explorer
+  Shift+F          Events filters / RBAC subject, namespace and groups
+  Shift+D          Select diagnostics, review redacted preview, confirm local export
+  Ctrl+S           Configure resource column sort (asc / desc, numeric-aware)
+  Ctrl+R           Reload validated views; failure preserves previous configuration
+  Alt + +/-        Resize inspector; theme, columns and panel preferences persist
   y / Y            Copy resource name / namespace/name to system clipboard
   :                Prepare scoped kubectl commands; Enter copies, never executes
   2 / 3 / 4 / 5    Nodes / Pods / Deployments / Namespaces
@@ -3002,7 +3516,7 @@ TERMINALS (TUI ONLY)
   F8               New local shell tab (up to 8 total tabs)
   F9               List sessions; Enter focus; Delete stop/close
   e (Pods)         Choose container and shell; Ctrl+S starts exec
-  Space / F2       Create utility pod (BusyBox): type RUN, Ctrl+S creates/attaches
+  Space / F2       Utility pod: F2 cycles BusyBox/Netshoot, RUN then Ctrl+S
   p                Configure pod/Service TCP port-forward; Ctrl+S starts
   Ctrl+PgUp/PgDn   Switch terminal tabs while terminal is focused
   Ctrl+]           Close focused terminal tab
@@ -3266,7 +3780,17 @@ mod tests {
         assert!(app.view == View::Repos);
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Tab);
+        assert!(app.view == View::Events);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.view == View::Rbac);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Tab);
         assert!(app.view == View::Overview);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.view == View::Rbac);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.view == View::Events);
         press(&mut app, KeyCode::BackTab);
         assert!(app.view == View::Repos);
         press(&mut app, KeyCode::Esc);
@@ -3298,6 +3822,108 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn dashboard_events_and_rbac_navigation_preserve_scope_and_apply_forms() {
+        let mut app = App::new(None, true, Some("payments".into()));
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.dashboard_selected, Some(0));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.kind, Kind::Nodes);
+        assert_eq!(app.target.namespace.as_deref(), Some("payments"));
+        press(&mut app, KeyCode::Char('E'));
+        assert!(app.view == View::Events);
+        assert!(!app.rows.is_empty());
+        press(&mut app, KeyCode::Char('F'));
+        let Some(Modal::Form(mut form)) = app.modal.take() else {
+            panic!("Expected event filter")
+        };
+        form.fields[0].1 = "Warning".into();
+        app.apply_form(&form).unwrap();
+        assert!(app.rows.iter().all(|r| r.status == "Warning"));
+        form.fields[0].1 = "Invalid".into();
+        assert!(app.apply_form(&form).is_err());
+        assert_eq!(app.events_filter.event_type.as_deref(), Some("Warning"));
+        press(&mut app, KeyCode::Char('B'));
+        press(&mut app, KeyCode::Char('F'));
+        let Some(Modal::Form(mut form)) = app.modal.take() else {
+            panic!("Expected RBAC subject")
+        };
+        form.fields[1].1 = "alice".into();
+        form.fields[3].1 = "developers".into();
+        app.apply_form(&form).unwrap();
+        assert!(app.view == View::Rbac);
+        assert!(!app.rows.is_empty());
+        assert!(app.rows[0].raw.to_string().contains("verbs"));
+        assert!(!app.warning.is_empty());
+    }
+
+    #[test]
+    fn numeric_sort_and_reload_keep_selected_uid_and_invalid_reload_keeps_config() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('2'));
+        app.rows[0].name = "worker-10".into();
+        app.rows[1].name = "worker-2".into();
+        app.selected = 1;
+        let selected = app.current().unwrap().uid.clone();
+        app.preferences.sorts.insert(
+            "nodes".into(),
+            crate::views::Sort {
+                column: "NAME".into(),
+                descending: false,
+            },
+        );
+        app.sort_current_rows();
+        assert_eq!(app.rows[0].name, "worker-2");
+        assert_eq!(app.current().unwrap().uid, selected);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.views_path = Some(file.path().into());
+        std::fs::write(
+            file.path(),
+            "views:\n  nodes:\n    columns: [NAME, STATUS]\n",
+        )
+        .unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.current().unwrap().uid, selected);
+        let before = serde_yaml_ng::to_string(&app.views_config).unwrap();
+        std::fs::write(file.path(), "views: {nodes: {columns: [INVALID]}}").unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(serde_yaml_ng::to_string(&app.views_config).unwrap(), before);
+        assert!(app.status.contains("previous configuration retained"));
+    }
+
+    #[test]
+    fn diagnostic_export_requires_review_and_does_not_overwrite_existing_file() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('D'));
+        let Some(Modal::Form(mut form)) = app.modal.take() else {
+            panic!("Expected selection")
+        };
+        form.fields[0].1 = "info,events".into();
+        app.apply_form(&form).unwrap();
+        let Some(Modal::Form(mut export)) = app.modal.take() else {
+            panic!("Expected redacted preview")
+        };
+        assert!(export.preview.contains("entries"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.json");
+        export.fields[0].1 = path.display().to_string();
+        assert!(app.apply_form(&export).is_err());
+        assert!(!path.exists());
+        export.fields[1].1 = "EXPORT".into();
+        app.apply_form(&export).unwrap();
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bundle["entries"].as_object().unwrap().len(), 2);
+        assert!(app.diagnostic_preview.is_none());
+        let previous = std::fs::read(&path).unwrap();
+        app.diagnostic_preview = Some(Box::new(serde_json::from_value(bundle).unwrap()));
+        assert!(app.apply_form(&export).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
     }
 
     #[test]
@@ -3518,9 +4144,9 @@ mod tests {
         assert!(app.busy && !app.cancelling && app.pending_navigation.is_none());
         press(&mut app, KeyCode::Char('T'));
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.theme, crate::theme::Theme::Light);
+        assert_eq!(app.theme, crate::theme::Theme::LinearLight);
         press(&mut app, KeyCode::Esc);
-        assert_eq!(app.theme, crate::theme::Theme::Dark);
+        assert_eq!(app.theme, crate::theme::Theme::Linear);
         press(&mut app, KeyCode::Char('T'));
         press(&mut app, KeyCode::Up);
         assert_eq!(app.theme, crate::theme::Theme::Nord);
@@ -3529,7 +4155,7 @@ mod tests {
         assert_eq!(app.theme, crate::theme::Theme::Nord);
         press(&mut app, KeyCode::Char('T'));
         press(&mut app, KeyCode::Tab);
-        assert_eq!(app.theme, crate::theme::Theme::Dark);
+        assert_eq!(app.theme, crate::theme::Theme::Linear);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.theme, crate::theme::Theme::Nord);
         assert_eq!(app.filter, "preserved");

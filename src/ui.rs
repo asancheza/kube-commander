@@ -309,6 +309,8 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
             "9",
             "0 network",
             "f repos",
+            "E events",
+            "B RBAC",
         ]
     } else {
         [
@@ -323,6 +325,8 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
             "9 explorer",
             "0 network",
             "f repos",
+            "E events",
+            "B RBAC",
         ]
     };
     frame.render_widget(
@@ -402,15 +406,18 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                 [Constraint::Percentage(100), Constraint::Percentage(0)]
             }
         } else {
-            [Constraint::Percentage(58), Constraint::Percentage(42)]
+            [
+                Constraint::Percentage(100 - app.inspector_percent),
+                Constraint::Percentage(app.inspector_percent),
+            ]
         })
         .split(body);
-        let configured = app.views_config.resource(app.kind, &app.custom_type);
+        let configured = app.configured_view();
         let visible = app.visible();
         let rows = visible.iter().map(|resource| {
             let color = match resource.status.as_str() {
                 "Ready" | "Running" | "Succeeded" | "Available" | "Active" | "Synced / Healthy"
-                | "UpToDate" => Color::Rgb(126, 223, 167),
+                | "UpToDate" | "Normal" | "Granted" => Color::Rgb(126, 223, 167),
                 _ => ORANGE,
             };
             let mut cells = if let Some(view) = configured {
@@ -449,6 +456,11 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                     },
                     Style::default().fg(ACCENT),
                 ));
+                let cost = &resource.raw["kubeCommanderCost"];
+                cells.push(Line::from(cost["monthly"].as_f64().map_or_else(
+                    || "N/A".into(),
+                    |amount| format!("{} {amount:.2}", cost["currency"].as_str().unwrap_or("")),
+                )));
             } else if configured.is_none() && app.kind == Kind::Network {
                 cells.push(Line::from(resource.summary.clone()));
             } else if configured.is_none() && app.kind == Kind::Argo {
@@ -458,6 +470,8 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                         .unwrap_or("Unknown")
                         .to_owned(),
                 ));
+            } else if configured.is_none() && matches!(app.view, View::Events | View::Rbac) {
+                cells.push(Line::from(resource.summary.clone()));
             }
             Row::new(cells).height(1)
         });
@@ -468,7 +482,11 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
         };
         let title = format!(
             " {}  {}/{} {} {}",
-            if app.kind == Kind::Custom {
+            if app.view == View::Events {
+                "EVENTS · F filters".into()
+            } else if app.view == View::Rbac {
+                "RBAC · F subject · ! caveats".into()
+            } else if app.kind == Kind::Custom {
                 app.custom_type.label()
             } else if app.kind == Kind::Network {
                 format!("NETWORK · b {}", app.network_filter.label())
@@ -494,14 +512,24 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
                     .map(crate::views::Column::header)
                     .collect(),
             )
+        } else if matches!(app.view, View::Events | View::Rbac) {
+            (
+                vec![
+                    Constraint::Percentage(35),
+                    Constraint::Percentage(15),
+                    Constraint::Percentage(50),
+                ],
+                vec!["NAME / NAMESPACE", "TYPE / GRANT", "REASON / TIME / RULES"],
+            )
         } else if app.kind == Kind::Nodes {
             (
                 vec![
                     Constraint::Min(18),
                     Constraint::Length(18),
                     Constraint::Length(15),
+                    Constraint::Length(15),
                 ],
-                vec![" NAME", "STATUS", "INTERNAL IP"],
+                vec![" NAME", "STATUS", "INTERNAL IP", "EST. / MONTH"],
             )
         } else if app.kind == Kind::Network {
             (
@@ -653,7 +681,9 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
             " 1–9 / 0 network   c context   Esc cancel read"
         }
     } else if app.view == View::Overview {
-        " ↑↓ warnings   Enter detail   i components   F3 snapshot   6 metrics"
+        " ←→ health cards · Enter list   ↑↓ warnings · Enter detail   i components   6 metrics"
+    } else if matches!(app.view, View::Events | View::Rbac) {
+        " F filters/subject   Ctrl+S sort   Enter full evidence   D diagnostic preview"
     } else if app.view == View::Repos {
         " Enter open   Backspace parent   e editor   d diff   Space Git/PR   / filter"
     } else if app.view == View::Metrics {
@@ -1323,7 +1353,18 @@ fn stat_card<T>(
     frame.render_widget(
         Paragraph::new(lines)
             .alignment(ratatui::layout::Alignment::Center)
-            .block(block(title)),
+            .block({
+                let index = if title.contains("NODES") {
+                    0
+                } else if title.contains("PODS") {
+                    1
+                } else {
+                    2
+                };
+                focused_block(title, app.dashboard_selected == Some(index)).title_bottom(
+                    Line::styled(" ←→ choose · Enter open ", Style::default().fg(MUTED)),
+                )
+            }),
         area,
     );
 }
@@ -1428,6 +1469,12 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
             }
         });
         let configured = app.views_config.metrics(app.metric_group);
+        crate::views::sort_usage(
+            configured,
+            &mut rows,
+            app.metric_group == 1,
+            app.preferences.sorts.get(&app.view_key()),
+        );
         let rows = rows.iter().map(|row| {
             Row::new(if let Some(view) = configured {
                 view.columns
@@ -1590,6 +1637,48 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
     };
     frame.render_widget(Clear, area);
     match modal {
+        Modal::Form(form) => {
+            let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+            frame.render_widget(
+                block(format!(" {} ", form.title)).title_bottom(
+                    " Tab fields · Ctrl+U clear · Ctrl+S apply · PgUp/Down preview · Esc cancel ",
+                ),
+                area,
+            );
+            let parts = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length((form.fields.len() * 3) as u16),
+                Constraint::Length(3),
+            ])
+            .split(inner);
+            frame.render_widget(
+                Paragraph::new(form.preview.clone())
+                    .wrap(Wrap { trim: false })
+                    .scroll((form.scroll, 0))
+                    .style(Style::default().fg(MUTED)),
+                parts[0],
+            );
+            let fields =
+                Layout::vertical(vec![Constraint::Length(3); form.fields.len()]).split(parts[1]);
+            for (index, (label, value)) in form.fields.iter().enumerate() {
+                frame.render_widget(
+                    Paragraph::new(value.clone()).block(block(*label).border_style(
+                        Style::default().fg(if index == form.selected {
+                            ACCENT
+                        } else {
+                            BORDER
+                        }),
+                    )),
+                    fields[index],
+                );
+            }
+            frame.render_widget(
+                Paragraph::new(form.error.clone())
+                    .style(Style::default().fg(ORANGE))
+                    .wrap(Wrap { trim: false }),
+                parts[2],
+            );
+        }
         Modal::Themes { selected, .. } => {
             let items = crate::theme::Theme::ALL
                 .iter()
@@ -2379,7 +2468,7 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
             .map(|line| Line::from(line.to_owned()))
             .collect();
     }
-    if app.inspector_raw {
+    if app.inspector_raw || matches!(app.view, View::Events | View::Rbac) {
         return json_lines(&serde_json::to_string_pretty(&resource.raw).expect("JSON value"));
     }
     let healthy = matches!(
@@ -2415,6 +2504,18 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
                     Style::default().fg(if field.warning { ORANGE } else { TEXT }),
                 ),
             ]));
+        }
+        if app.kind == Kind::Nodes
+            && let Some(cost) = resource.raw.get("kubeCommanderCost")
+        {
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                " ── COMPUTE COST ESTIMATE ",
+                Style::default().fg(ACCENT),
+            ));
+            lines.extend(json_lines(
+                &serde_json::to_string_pretty(cost).expect("Cost JSON"),
+            ));
         }
     }
     lines
@@ -2542,6 +2643,10 @@ mod tests {
     #[test]
     fn resource_and_inspector_borders_follow_keyboard_focus_without_losing_selection() {
         use crossterm::event::{KeyCode, KeyEvent};
+        let border = Color::Rgb(35, 37, 42);
+        let accent = Color::Rgb(113, 112, 255);
+        let text = Color::Rgb(247, 248, 248);
+        let muted = Color::Rgb(138, 143, 152);
         let mut app = App::new(None, true, None);
         app.start(Some("demo-europe".into()));
         app.key(KeyEvent::from(KeyCode::Char('2')));
@@ -2561,15 +2666,15 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert_eq!(
                 buffer[(panes[0].x, panes[0].y)].fg,
-                if inspector { BORDER } else { ACCENT }
+                if inspector { border } else { accent }
             );
             assert_eq!(
                 buffer[(panes[1].x, panes[1].y)].fg,
-                if inspector { ACCENT } else { BORDER }
+                if inspector { accent } else { border }
             );
             assert_eq!(
                 buffer[(panes[0].x + 3, panes[0].y + 3)].fg,
-                if inspector { MUTED } else { TEXT }
+                if inspector { muted } else { text }
             );
             assert_eq!(app.current().unwrap().uid, uid);
         }
@@ -2710,8 +2815,14 @@ mod tests {
             assert!(pane_text(0).contains("NODES"));
             assert!(pane_text(1).contains("PODS"));
             assert!(pane_text(1).contains("ACTIVE RIGHT"));
-            assert_eq!(terminal.backend().buffer()[(areas[0].x, 8)].fg, BORDER);
-            assert_eq!(terminal.backend().buffer()[(areas[1].x, 8)].fg, ACCENT);
+            assert_eq!(
+                terminal.backend().buffer()[(areas[0].x, 8)].fg,
+                Color::Rgb(35, 37, 42)
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(areas[1].x, 8)].fg,
+                Color::Rgb(113, 112, 255)
+            );
             right.modal = Some(Modal::Text {
                 title: "Only right modal".into(),
                 body: "Right details".into(),
@@ -3273,6 +3384,8 @@ mod tests {
                     .collect::<String>();
                 for expected in [
                     "THEME",
+                    "Linear",
+                    "Linear Light",
                     "Dark",
                     "Light",
                     "Dracula",

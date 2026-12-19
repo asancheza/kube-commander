@@ -40,7 +40,10 @@ systemTheme.addEventListener("change", (event) => {
 const token = document.querySelector('meta[name="kube-token"]').content;
 const kinds = ["nodes", "pods", "deployments", "namespaces", "resourcequotas"];
 const titles = { overview:"Overview", metrics:"Metrics", nodes: "Nodes", pods: "Pods", deployments: "Deployments", namespaces: "Namespaces", resourcequotas:"Resource quotas", argo:"Argo" };
+titles.events="Events";titles.rbac="RBAC explorer";
 const descriptions = {
+  events:"Normal and Warning events: namespace, resource, reason and time filters.",
+  rbac:"Trace subjects through bindings, roles and effective RBAC grants.",
   overview:"Cluster health, capacity and recent warning events.",
   metrics:"Live resource usage and historical cluster telemetry.",
   nodes: "Infrastructure at your fingertips.",
@@ -57,6 +60,10 @@ const actionInfo = {
   restart: ["Restart deployment", "Requests a rolling restart. Command success means the restart was accepted, not that the rollout has completed."],
 };
 const state = {
+  viewConfig:{views:{}}, sorts:{}, inspectorHidden:false, inspectorWidth:42,
+  eventsFilter:{event_type:null,resource:null,reason:null,since_seconds:null},
+  rbacSubject:{kind:"User",name:"",namespace:null,groups:[]},
+  diagnosticBundle:null, utilityPresets:[], preferencesSource:null,
   context: "", namespace: null, kind: "overview", rows: [], selected: null,
   busy: false, mutating: false, demo: false, failed: false, ready: false,
   pending: null, refreshSeconds: 15, refreshed: 0,
@@ -69,12 +76,108 @@ const state = {
 const identity = (r) => r.namespace ? `${r.namespace}/${r.name}` : r.name;
 const target = () => ({ context: state.context, namespace: state.namespace });
 const selected = () => state.rows.find((row) => row.uid === state.selected);
-const healthy = (r) => ["Ready", "Running", "Succeeded", "Available", "Active", "Synced / Healthy", "UpToDate"].includes(r.status);
+const healthy = (r) => ["Ready", "Running", "Succeeded", "Available", "Active", "Synced / Healthy", "UpToDate", "Normal", "Granted"].includes(r.status);
 const resourceRef = (r) => ({ name: r.name, namespace: r.namespace, uid: r.uid, status: "", summary: "", raw: {} });
 
 function visible() {
   const query = $("filter").value.toLowerCase();
-  return state.rows.filter((row) => `${identity(row)} ${row.status} ${row.summary}`.toLowerCase().includes(query));
+  const rows=state.rows.filter((row) => `${identity(row)} ${row.status} ${row.summary}`.toLowerCase().includes(query));
+  const config=configuredView();
+  const sort=state.sorts[state.kind] || config?.sort;
+  if (sort) {
+    const column=currentColumns().find((column)=>columnHeader(column)===sort.column);
+    if (column) rows.sort((a,b)=>{
+      const order=numericCompare(columnValue(column,a),columnValue(column,b));
+      return (sort.descending?-order:order) || identity(a).localeCompare(identity(b));
+    });
+    else {
+      console.warn(`Saved sort column ${sort.column} is no longer available in ${state.kind}.`);
+      notice(`Saved sort column ${sort.column} is no longer available; choose a visible header.`);
+      delete state.sorts[state.kind];
+    }
+  }
+  return rows;
+}
+
+const uiKey="kube-commander-web-preferences";
+let preferenceError="";
+try {
+  const saved=localStorage.getItem(uiKey);
+  if (saved) {
+    const prefs=JSON.parse(saved);
+    if (!prefs || typeof prefs!=="object" || Array.isArray(prefs) ||
+        Object.keys(prefs).some(k=>!["sorts","inspectorHidden","inspectorWidth","source"].includes(k)) ||
+        typeof prefs.inspectorHidden!=="boolean" || !Number.isInteger(prefs.inspectorWidth) ||
+        prefs.inspectorWidth<20 || prefs.inspectorWidth>80 || !prefs.sorts || typeof prefs.sorts!=="object" ||
+        (prefs.source!==null && (typeof prefs.source!=="string" || prefs.source.length>65536)) ||
+        Object.values(prefs.sorts).some(s=>!s || typeof s.column!=="string" ||
+          s.column.length>64 || typeof s.descending!=="boolean")) throw new Error("Invalid saved UI preferences");
+    state.sorts=prefs.sorts;state.inspectorHidden=prefs.inspectorHidden;
+    state.inspectorWidth=prefs.inspectorWidth;state.preferencesSource=prefs.source;
+  }
+} catch(error) {
+  preferenceError=`UI preferences could not be loaded: ${error.message}`;
+  console.warn(preferenceError);
+}
+
+function saveUiPreferences() {
+  try {localStorage.setItem(uiKey,JSON.stringify({sorts:state.sorts,inspectorHidden:state.inspectorHidden,
+    inspectorWidth:state.inspectorWidth,source:state.preferencesSource}));}
+  catch(error) {console.warn("UI preferences could not be saved.",error);notice("View changed, but preferences could not be saved.");}
+}
+function configuredView() {
+  const qualified={nodes:"v1/nodes",pods:"v1/pods",deployments:"apps/v1/deployments",
+    namespaces:"v1/namespaces",resourcequotas:"v1/resourcequotas"};
+  return state.viewConfig?.views?.[qualified[state.kind]] || state.viewConfig?.views?.[state.kind];
+}
+function currentColumns() {return configuredView()?.columns || ["IDENTITY","STATUS","SUMMARY"];}
+function columnHeader(column) {return typeof column==="string"?(column==="IDENTITY"?"NAME / NAMESPACE":column.replaceAll("_"," ")):column.name;}
+function usageHeader(column) {return column==="CPU"?"CPU cores":column==="MEMORY"?"RAM MiB":columnHeader(column);}
+function usageValue(column,row,namespaceGroup) {
+  switch(column) {
+    case "NAME":return row.name;case "NAMESPACE":return namespaceGroup?row.name:(row.namespace||"—");
+    case "IDENTITY":return identity(row);case "CPU":return row.cpu_cores.toFixed(3);
+    case "MEMORY":return (row.memory_bytes/1048576).toFixed(1);
+    case "SAMPLE":return row.timestamp;case "WINDOW":return row.window||"—";
+    default:return `${row.timestamp} ${row.window}${row.count?` · ${row.count} reported pods`:""}`;
+  }
+}
+function pointer(value,path) {
+  for (const part of path.slice(1).split("/")) {
+    if (value===null || typeof value!=="object") return null;
+    value=value[part.replaceAll("~1","/").replaceAll("~0","~")];
+  }
+  return value;
+}
+function columnValue(column,row) {
+  if (typeof column!=="string") {
+    const value=pointer(row.raw,column.path);
+    return value===null || value===undefined?"-":Array.isArray(value)?"[array]":typeof value==="object"?"{object}":String(value);
+  }
+  const raw=row.raw;
+  switch(column) {
+    case "NAME":return row.name; case "IDENTITY":return identity(row);
+    case "NAMESPACE":return row.namespace||"—";case "STATUS":return row.status;case "SUMMARY":return row.summary;
+    case "TYPE":return raw.kind||"—";case "API_VERSION":return raw.apiVersion||"—";
+    case "CREATED":return raw.metadata?.creationTimestamp||"—";
+    case "AGE":return raw.metadata?.creationTimestamp && Number.isFinite(Date.parse(raw.metadata.creationTimestamp))?
+      String(Math.max(0,Math.round((Date.now()-Date.parse(raw.metadata.creationTimestamp))/1000))):"—";
+    case "RESTARTS":return String((raw.status?.containerStatuses||[]).reduce((n,c)=>n+(c.restartCount||0),0));
+    case "READY":
+      if (raw.kind==="Pod" && raw.spec?.containers) return `${(raw.status?.containerStatuses||[]).filter(c=>c.ready).length}/${raw.spec.containers.length}`;
+      if (["Deployment","ReplicaSet","StatefulSet"].includes(raw.kind)) return `${raw.status?.readyReplicas||0}/${raw.spec?.replicas??1}`;
+      if (raw.kind==="DaemonSet" && raw.status?.desiredNumberScheduled!==undefined) return `${raw.status.numberReady||0}/${raw.status.desiredNumberScheduled}`;
+      return "-";
+    case "NODE":return raw.spec?.nodeName||"—";case "VERSION":return raw.status?.nodeInfo?.kubeletVersion||"—";
+    case "INTERNAL_IP":return (raw.status?.addresses||[]).filter(a=>a.type==="InternalIP").map(a=>a.address).join(", ")||"—";
+    default:return "—";
+  }
+}
+const numericCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});
+function numericCompare(a,b) {
+  const na=Number(a),nb=Number(b);
+  return a.trim() && b.trim() && Number.isFinite(na) && Number.isFinite(nb)?
+    na-nb:numericCollator.compare(a,b);
 }
 
 function notice(text, isError = false) {
@@ -106,7 +209,11 @@ async function api(request, confirmation = null) {
   let data;
   try { data = JSON.parse(text); }
   catch { throw new Error(`Local server returned HTTP ${response.status}: ${text.slice(0, 1000)}`); }
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error=new Error(data.error || `HTTP ${response.status}`);
+    error.status=response.status;
+    throw error;
+  }
   if (data.warnings?.length) notice(data.warnings.join("\n"));
   return data;
 }
@@ -139,6 +246,11 @@ function badge(row) {
 }
 
 function render() {
+  $("events-controls").hidden=state.kind!=="events";
+  $("rbac-controls").hidden=state.kind!=="rbac";
+  $("utility-open").hidden=state.kind!=="pods";
+  document.body.classList.toggle("hide-inspector",state.inspectorHidden);
+  document.documentElement.style.setProperty("--inspector-width",`${state.inspectorWidth}%`);
   const filtered = visible();
   if (!filtered.some((r) => r.uid === state.selected)) state.selected = filtered[0]?.uid ?? null;
   $("page-title").replaceChildren(document.createTextNode(titles[state.kind]));
@@ -178,6 +290,21 @@ function render() {
   $("resource-count").textContent = filtered.length;
   $("shown-count").textContent = `${filtered.length} of ${state.rows.length} returned resources${state.kind==="argo" && state.argoPartial?" · PARTIAL":""}`;
   $("rows").replaceChildren();
+  const columns=currentColumns();
+  const header=document.createElement("tr");
+  for (const column of columns) {
+    const th=element("th");
+    const button=element("button","column-sort",columnHeader(column));
+    const sort=state.sorts[state.kind] || configuredView()?.sort;
+    th.setAttribute("aria-sort",sort?.column===columnHeader(column)?(sort.descending?"descending":"ascending"):"none");
+    button.title="Sort column (ascending / descending)";
+    button.addEventListener("click",()=>{
+      state.sorts[state.kind]={column:columnHeader(column),descending:sort?.column===columnHeader(column)?!sort.descending:false};
+      saveUiPreferences();render();
+    });
+    th.append(button);header.append(th);
+  }
+  document.querySelector(".resource-panel thead").replaceChildren(header);
   for (const row of filtered) {
     const tr = document.createElement("tr");
     tr.className = `resource-row${row.uid === state.selected ? " selected" : ""}`;
@@ -192,7 +319,12 @@ function render() {
     status.append(badge(row));
     const summary = document.createElement("td");
     summary.textContent = row.summary;
-    tr.append(name, status, summary);
+    for (const column of columns) {
+      if (column==="NAME" || column==="IDENTITY") tr.append(name.cloneNode(true));
+      else if (column==="STATUS") tr.append(status.cloneNode(true));
+      else if (column==="SUMMARY") tr.append(summary.cloneNode(true));
+      else tr.append(element("td","",columnValue(column,row)));
+    }
     const choose = () => { state.selected = row.uid; render(); };
     tr.addEventListener("click", choose);
     tr.addEventListener("keydown", (event) => {
@@ -279,12 +411,21 @@ function sourceError(section) {
   return error;
 }
 
-function metricTable(headers, rows) {
+function metricTable(headers, rows, onSort=null, sort=null) {
   const wrapper=element("div","metric-table-wrap");
   const table=element("table");
   const thead=element("thead");
   const heading=element("tr");
-  headers.forEach((text)=>heading.append(element("th","",text)));
+  headers.forEach((text)=>{
+    const th=element("th");
+    if (onSort) {
+      const button=element("button","column-sort",text);
+      button.addEventListener("click",()=>onSort(text));
+      th.setAttribute("aria-sort",sort?.column===text?(sort.descending?"descending":"ascending"):"none");
+      th.append(button);
+    } else {th.textContent=text;}
+    heading.append(th);
+  });
   thead.append(heading);
   const body=element("tbody");
   rows.forEach((cells)=>{
@@ -322,6 +463,12 @@ function renderTelemetry() {
       metricCard("CPU / ALLOCATABLE",data.live.total,(d)=>`${d.cpu_cores.toFixed(2)} / ${d.allocatable_cpu.toFixed(2)}`,(d)=>`${d.allocatable_cpu>0?(100*d.cpu_cores/d.allocatable_cpu).toFixed(1)+"%":"N/A"} · cores · ${d.reported_nodes} nodes`),
       metricCard("MEMORY / ALLOCATABLE",data.live.total,(d)=>`${(d.memory_bytes/1073741824).toFixed(1)} / ${(d.allocatable_memory/1073741824).toFixed(1)}`,(d)=>`${d.allocatable_memory>0?(100*d.memory_bytes/d.allocatable_memory).toFixed(1)+"%":"N/A"} · GiB · Metrics Server`),
     );
+    const destinations=["nodes","pods","deployments","metrics","metrics"];
+    [...cards.children].forEach((card,index)=>{
+      const button=element("button","button secondary",`Open ${titles[destinations[index]]}`);
+      button.addEventListener("click",()=>switchKind(destinations[index]));
+      card.append(button);
+    });
     root.append(cards);
     const components=element("section","metric-card");
     components.append(element("h2","","Detected components"));
@@ -387,12 +534,20 @@ function renderTelemetry() {
     }
     const query=$("metrics-filter").value.toLowerCase();
     rows=rows.filter((row)=>identity(row).toLowerCase().includes(query));
-    const sort=$("metrics-sort").value;
-    rows.sort((a,b)=>b[sort]-a[sort]);
-    $("live-metrics").append(metricTable(["RESOURCE","CPU (CORES)","MEMORY (MiB)","SAMPLE TIME / WINDOW"],rows.map((row)=>[
-      identity(row),row.cpu_cores.toFixed(3),(row.memory_bytes/1048576).toFixed(1),
-      `${row.timestamp} ${row.window}${row.count?` · ${row.count} reported pods`:""}`,
-    ])));
+    const key=`metrics/${group}`,config=state.viewConfig?.views?.[key];
+    const columns=config?.columns||["IDENTITY","CPU","MEMORY",{name:"SAMPLE TIME / WINDOW"}];
+    const sort=state.sorts[key] || config?.sort || {column:$("metrics-sort").value==="memory_bytes"?"RAM MiB":"CPU cores",descending:true};
+    const column=columns.find(c=>usageHeader(c)===sort.column);
+    if (column) rows.sort((a,b)=>{
+      const comparison=column==="CPU"?a.cpu_cores-b.cpu_cores:column==="MEMORY"?a.memory_bytes-b.memory_bytes:
+        numericCompare(usageValue(column,a,group==="namespaces"),usageValue(column,b,group==="namespaces"));
+      return (sort.descending?-comparison:comparison)||identity(a).localeCompare(identity(b));
+    });
+    $("live-metrics").append(metricTable(columns.map(usageHeader),
+      rows.map(row=>columns.map(c=>usageValue(c,row,group==="namespaces"))),header=>{
+        state.sorts[key]={column:header,descending:sort.column===header?!sort.descending:false};
+        saveUiPreferences();renderTelemetry();
+      },sort));
     $("live-metrics").append(element("p","telemetry-scope",
       "Metrics Server reports CPU averaged over each sample window and memory working set. Missing/pending pods may have no sample; namespace sums include only reported pods."));
   } else { $("live-metrics").append(sourceError(section)); }
@@ -477,8 +632,15 @@ async function fetchRows() {
     const data=await api({op:"metrics",target:target(),range:state.historyRange});
     state.metrics=data.metrics;
   } else {
-    const data = await api({ op: "fetch", target: target(), kind: state.kind });
+    let request={op:"fetch",target:target(),kind:state.kind};
+    if (state.kind==="events") request={op:"events",target:target(),filter:state.eventsFilter};
+    if (state.kind==="rbac") {
+      if (!state.rbacSubject.name.trim()) throw new Error("Enter a subject in the RBAC explorer, then choose Trace access.");
+      request={op:"rbac",target:target(),subject:state.rbacSubject};
+    }
+    const data = await api(request);
     state.rows = data.rows;
+    if (data.views) state.viewConfig=data.views;
     if (state.kind==="argo") {
       state.argoSources=data.sources;
       state.argoPartial=data.partial;
@@ -657,6 +819,19 @@ async function bootstrap() {
   state.demo = data.demo;
   state.refreshSeconds = data.refresh_seconds;
   state.contexts=data.contexts;
+  state.viewConfig=data.views;
+  state.utilityPresets=data.presets;
+  if (state.demo && !state.rbacSubject.name) {state.rbacSubject.name="alice";$("rbac-name").value="alice";}
+  if (state.preferencesSource!==null) {
+    try {
+      const config=await api({op:"view_config",reload:false,source:state.preferencesSource});
+      state.viewConfig=config.views;
+    } catch(error) {
+      if (error.status!==400) throw error;
+      preferenceError=`Saved view configuration rejected; previous configuration retained: ${error.message}`;
+      state.preferencesSource=null;console.warn(preferenceError);
+    }
+  }
   $("context").replaceChildren();
   if (!data.current) {
     const placeholder=element("option","","Choose a context…");
@@ -677,6 +852,7 @@ async function bootstrap() {
   if (state.context) {
     state.ready=true;
     await fetchRows();
+    if (preferenceError) notice(preferenceError,true);
   } else {
     state.ready=false;
     $("status").textContent="Choose a context · no cluster contacted";
@@ -716,7 +892,11 @@ $("connect-context").addEventListener("click",connectInitialContext);
 $("context-dialog").addEventListener("cancel",(event)=>{if(!state.ready)event.preventDefault();});
 $("filter").addEventListener("input", render);
 $("metrics-group").addEventListener("change",renderTelemetry);
-$("metrics-sort").addEventListener("change",renderTelemetry);
+$("metrics-sort").addEventListener("change",()=>{
+  const key=`metrics/${$("metrics-group").value}`;
+  state.sorts[key]={column:$("metrics-sort").value==="memory_bytes"?"RAM MiB":"CPU cores",descending:true};
+  saveUiPreferences();renderTelemetry();
+});
 $("metrics-filter").addEventListener("input",renderTelemetry);
 $("history-range").addEventListener("change",async()=>{
   if (state.busy) return;
@@ -755,6 +935,93 @@ $("load-namespaces").addEventListener("click", () => perform("Loading namespaces
   $("status").textContent = "Namespace suggestions loaded. You can also type a namespace directly.";
 }));
 document.querySelectorAll("[data-kind]").forEach((button) => button.addEventListener("click", () => switchKind(button.dataset.kind)));
+$("events-controls").addEventListener("submit",event=>{
+  event.preventDefault();
+  state.eventsFilter={event_type:$("events-type").value||null,resource:$("events-resource").value.trim()||null,
+    reason:$("events-reason").value.trim()||null,since_seconds:$("events-since").value===""?null:Number($("events-since").value)};
+  void refresh();
+});
+$("rbac-controls").addEventListener("submit",event=>{
+  event.preventDefault();
+  state.rbacSubject={kind:$("rbac-kind").value,name:$("rbac-name").value.trim(),namespace:$("rbac-namespace").value.trim()||null,
+    groups:$("rbac-groups").value.split(",").map(s=>s.trim()).filter(Boolean)};
+  void refresh();
+});
+$("settings-open").addEventListener("click",()=>perform("Reading view settings…",async()=>{
+  const data=await api({op:"view_config",reload:false,source:null});
+  $("settings-source").value=data.source;$("settings-inspector").checked=!state.inspectorHidden;
+  $("settings-width").value=state.inspectorWidth;$("settings-error").textContent="";
+  $("settings-dialog").showModal();
+}));
+$("settings-cancel").addEventListener("click",()=>$("settings-dialog").close());
+async function changeViews(reload) {
+  $("settings-error").textContent="";
+  if (!$("settings-width").reportValidity()) return;
+  await perform("Validating view configuration…",async()=>{
+    try {
+      const data=await api({op:"view_config",reload,source:reload?null:$("settings-source").value});
+      state.viewConfig=data.views;state.preferencesSource=data.source;
+      state.inspectorHidden=!$("settings-inspector").checked;state.inspectorWidth=Number($("settings-width").value);
+      saveUiPreferences();render();$("settings-dialog").close();
+    } catch(error) {$("settings-error").textContent=error.message;throw error;}
+  });
+}
+$("settings-apply").addEventListener("click",()=>changeViews(false));
+$("settings-reload").addEventListener("click",()=>changeViews(true));
+function clearDiagnosticPreview() {
+  state.diagnosticBundle=null;$("diagnostics-reviewed").checked=false;
+  $("diagnostics-reviewed").disabled=true;$("diagnostics-download").disabled=true;
+  $("diagnostics-preview").textContent="Choose diagnostics, then generate a redacted preview.";
+}
+$("diagnostics-open").addEventListener("click",()=>{
+  clearDiagnosticPreview();$("diagnostics-error").textContent="";$("diagnostics-dialog").showModal();
+});
+$("diagnostics-cancel").addEventListener("click",()=>$("diagnostics-dialog").close());
+$("diagnostics-selection").addEventListener("change",clearDiagnosticPreview);
+$("diagnostics-build").addEventListener("click",()=>perform("Collecting selected diagnostics…",async()=>{
+  clearDiagnosticPreview();$("diagnostics-error").textContent="";
+  const selected=[...$("diagnostics-selection").querySelectorAll("input:checked")].map(input=>input.value);
+  try {
+    const data=await api({op:"diagnostics",target:target(),selected,kind:kinds.includes(state.kind)||state.kind==="argo"?state.kind:"nodes",
+      subject:state.rbacSubject.name?state.rbacSubject:null});
+    const current=[...$("diagnostics-selection").querySelectorAll("input:checked")].map(input=>input.value);
+    if (JSON.stringify(current)!==JSON.stringify(selected)) throw new Error("Selection changed; generate a new preview.");
+    state.diagnosticBundle=data.bundle;$("diagnostics-preview").textContent=JSON.stringify(data.bundle,null,2);
+    $("diagnostics-reviewed").disabled=false;
+  } catch(error) {$("diagnostics-error").textContent=error.message;throw error;}
+}));
+$("diagnostics-reviewed").addEventListener("change",()=>{
+  $("diagnostics-download").disabled=!state.diagnosticBundle || !$("diagnostics-reviewed").checked;
+});
+$("diagnostics-download").addEventListener("click",()=>{
+  if (!state.diagnosticBundle || !$("diagnostics-reviewed").checked) return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(state.diagnosticBundle,null,2)],{type:"application/json"}));
+  const link=element("a");link.href=url;link.download="kube-commander-diagnostics.json";
+  document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),0);
+});
+function renderUtility() {
+  const preset=state.utilityPresets.find(p=>p.name===$("utility-preset").value);
+  $("utility-description").textContent=preset?`${preset.image} — ${preset.description}`:"Preset unavailable; refresh the connection.";
+  const identity=`${$("utility-namespace").value.trim()}/${$("utility-name").value.trim()}`;
+  $("utility-target").textContent=`Context ${state.context} · new pod ${identity}`;
+  $("utility-create").disabled=state.demo || !preset || $("utility-confirm").value!==identity;
+}
+$("utility-open").addEventListener("click",()=>{
+  $("utility-namespace").value=state.namespace||"default";$("utility-confirm").value="";
+  $("utility-error").textContent=state.demo?"Pod creation is disabled in offline demo mode.":"";
+  renderUtility();$("utility-dialog").showModal();
+});
+["utility-preset","utility-namespace","utility-name","utility-confirm"].forEach(id=>$(id).addEventListener("input",renderUtility));
+$("utility-cancel").addEventListener("click",()=>$("utility-dialog").close());
+$("utility-create").addEventListener("click",()=>perform("Creating utility pod…",async()=>{
+  try {
+    const namespace=$("utility-namespace").value.trim(),name=$("utility-name").value.trim();
+    await api({op:"utility_pod",target:{context:state.context,namespace},name,preset:$("utility-preset").value},
+      $("utility-confirm").value);
+    $("utility-dialog").close();notice(`Created ${namespace}/${name}. Use kubectl exec for a shell (pods/exec permission); delete explicitly after use.`);
+    await fetchRows();
+  } catch(error) {$("utility-error").textContent=error.message;throw error;}
+}));
 $("full-details").addEventListener("click", inspect);
 $("close-text").addEventListener("click", () => $("text-dialog").close());
 $("cancel-action").addEventListener("click", () => $("confirm-dialog").close());
@@ -766,6 +1033,7 @@ $("confirm-input").addEventListener("keydown", (event) => { if (event.key === "E
 $("confirm-action").addEventListener("click", mutate);
 $("help").addEventListener("click", () => showText("Keyboard shortcuts", [
   "1 / 6             Overview / Metrics",
+  "Shift+E / Shift+B Events / RBAC explorer",
   "2 / 3 / 4 / 5    Nodes / Pods / Deployments / Namespaces",
   "↑ ↓ / j k        Select resource", "/                 Filter resources",
   "c / n             Focus context / namespace", "r                 Refresh",
@@ -786,6 +1054,8 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key==="1") void switchKind("overview");
+  else if (event.key==="E") void switchKind("events");
+  else if (event.key==="B") void switchKind("rbac");
   else if (event.key==="6") void switchKind("metrics");
   else if (event.key==="7") void switchKind("resourcequotas");
   else if (event.key==="8") void switchKind("argo");

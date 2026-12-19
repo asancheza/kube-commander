@@ -91,6 +91,32 @@ pub struct Target {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
+    Events {
+        target: Target,
+        #[serde(default)]
+        filter: crate::events::Filter,
+    },
+    Rbac {
+        target: Target,
+        subject: crate::rbac::Subject,
+    },
+    Diagnostics {
+        target: Target,
+        selected: Vec<String>,
+        #[serde(default)]
+        kind: Kind,
+        subject: Option<crate::rbac::Subject>,
+    },
+    UtilityPod {
+        target: Target,
+        name: String,
+        preset: crate::utility::Preset,
+    },
+    ViewConfig {
+        #[serde(default)]
+        reload: bool,
+        source: Option<String>,
+    },
     #[serde(skip)]
     Repos {
         browser: Box<crate::repos::Browser>,
@@ -178,6 +204,8 @@ pub enum Request {
 }
 
 pub enum Response {
+    Rbac(Box<crate::rbac::Inventory>),
+    Diagnostics(Box<crate::diagnostics::Bundle>),
     RepoRows(Vec<Resource>, String),
     RepoEditor(PathBuf),
     Network(Box<crate::network::Inventory>),
@@ -537,6 +565,43 @@ fn demo_explorer(ty: &crate::custom::Type, namespace: Option<&str>) -> Result<Ve
 
 pub fn demo(request: Request) -> Result<Reply> {
     let response = match request {
+        Request::Events { target, filter } => {
+            Response::Rows(crate::events::demo(&filter, target.namespace.as_deref())?)
+        }
+        Request::Rbac { target, subject } => Response::Rbac(Box::new(crate::rbac::demo(
+            &subject,
+            target.namespace.as_deref(),
+        )?)),
+        Request::Diagnostics {
+            target,
+            selected,
+            kind,
+            subject,
+        } => {
+            crate::diagnostics::validate_selection(&selected)?;
+            let mut entries = std::collections::BTreeMap::new();
+            for name in &selected {
+                let value = match name.as_str() {
+                    "info" => crate::info::snapshot(None, crate::theme::Theme::Linear),
+                    "config" => {
+                        serde_json::json!({"context":target.context,"namespace":target.namespace,"mode":"demo"})
+                    }
+                    _ => response_value(
+                        demo(diagnostic_request(name, &target, kind, subject.as_ref())?)?.response,
+                    )?,
+                };
+                entries.insert(name.clone(), value);
+            }
+            let mut bundle = crate::diagnostics::preview(entries, &selected)?;
+            bundle.push_warning(format!(
+                "Context {} · namespace {} · OFFLINE DEMO",
+                target.context,
+                target.namespace.as_deref().unwrap_or("all")
+            ));
+            Response::Diagnostics(Box::new(bundle))
+        }
+        Request::ViewConfig { .. } => bail!("View configuration requires an interface"),
+        Request::UtilityPod { .. } => bail!("Mutations are disabled in offline demo mode"),
         Request::Repos { .. } => {
             bail!("Local repository operations are disabled in offline demo mode")
         }
@@ -676,6 +741,12 @@ impl Backend {
         self
     }
 
+    pub(crate) fn for_benchmark(executable: PathBuf, cancelled: Arc<AtomicBool>) -> Self {
+        let mut backend = Self::new(None, cancelled);
+        backend.executable = executable.into_os_string();
+        backend
+    }
+
     fn with_progress(
         mut self,
         progress: tokio::sync::watch::Sender<String>,
@@ -723,6 +794,16 @@ impl Backend {
                     "An explicit context is required"
                 );
             }
+            Request::Events { target, .. }
+            | Request::Rbac { target, .. }
+            | Request::Diagnostics { target, .. }
+            | Request::UtilityPod { target, .. } => {
+                ensure!(
+                    !target.context.is_empty(),
+                    "An explicit context is required"
+                );
+            }
+            Request::ViewConfig { .. } => {}
             Request::Repos { .. } => {}
             Request::Custom { target, .. }
             | Request::Network { target }
@@ -738,10 +819,14 @@ impl Backend {
             }
         }
         let response = self.execute_inner(request)?;
-        Ok(Reply {
-            response,
-            warnings: self.warnings.take(),
-        })
+        let mut warnings = self.warnings.take();
+        if matches!(&response, Response::Diagnostics(_)) {
+            warnings = warnings
+                .iter()
+                .map(|warning| crate::diagnostics::redact_text(warning))
+                .collect();
+        }
+        Ok(Reply { response, warnings })
     }
 
     fn discover_types(&self, target: &Target) -> Result<Vec<crate::custom::Type>> {
@@ -757,7 +842,119 @@ impl Backend {
     }
 
     fn execute_inner(&self, request: Request) -> Result<Response> {
+        if let Request::Diagnostics { selected, .. } = &request {
+            crate::diagnostics::validate_selection(selected)?;
+        }
         match request {
+            Request::Events { target, filter } => {
+                filter.validate()?;
+                let value = self.read_filtered_api_list_pages(
+                    &target,
+                    "events",
+                    true,
+                    "/api/v1",
+                    false,
+                    |_| Ok(()),
+                )?;
+                Ok(Response::Rows(crate::events::list(
+                    value,
+                    &filter,
+                    time::OffsetDateTime::now_utc(),
+                )?))
+            }
+            Request::Rbac { target, subject } => {
+                subject.validate()?;
+                let mut warnings = Vec::new();
+                let mut read = |kind, namespaced| match self.read_api_list_pages(
+                    &target,
+                    kind,
+                    namespaced,
+                    "/apis/rbac.authorization.k8s.io/v1",
+                    |_| Ok(()),
+                ) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        warnings.push(format!("{kind} unavailable: {error:#}"));
+                        serde_json::json!({"items":[]})
+                    }
+                };
+                let roles = read("roles", true);
+                let cluster_roles = read("clusterroles", false);
+                let bindings = read("rolebindings", true);
+                let cluster_bindings = read("clusterrolebindings", false);
+                ensure!(
+                    warnings.len() < 4,
+                    "RBAC inventory unavailable:\n{}",
+                    warnings.join("\n")
+                );
+                let mut inventory = crate::rbac::inventory(
+                    &roles,
+                    &cluster_roles,
+                    &bindings,
+                    &cluster_bindings,
+                    &subject,
+                    target.namespace.as_deref(),
+                )?;
+                inventory.warnings.extend(warnings);
+                Ok(Response::Rbac(Box::new(inventory)))
+            }
+            Request::Diagnostics {
+                target,
+                selected,
+                kind,
+                subject,
+            } => {
+                let mut entries = std::collections::BTreeMap::new();
+                for name in &selected {
+                    let value = match name.as_str() {
+                        "info" => crate::info::snapshot(
+                            self.kubeconfig.as_deref(),
+                            crate::theme::Theme::Linear,
+                        ),
+                        "config" => {
+                            serde_json::json!({"context":target.context,"namespace":target.namespace})
+                        }
+                        _ => response_value(self.execute_inner(diagnostic_request(
+                            name,
+                            &target,
+                            kind,
+                            subject.as_ref(),
+                        )?)?)?,
+                    };
+                    entries.insert(name.clone(), value);
+                }
+                let mut bundle = crate::diagnostics::preview(entries, &selected)?;
+                bundle.push_warning(format!(
+                    "Context {} · namespace {}",
+                    target.context,
+                    target.namespace.as_deref().unwrap_or("all")
+                ));
+                for warning in self.warnings.borrow().iter() {
+                    bundle.push_warning(warning.clone());
+                }
+                Ok(Response::Diagnostics(Box::new(bundle)))
+            }
+            Request::UtilityPod {
+                target,
+                name,
+                preset,
+            } => {
+                let manifest = crate::utility::manifest(&target, &name, preset)?;
+                let file = write_private_json(&manifest)?;
+                let mut args = scoped_args(&target, true);
+                args.extend([
+                    "create".into(),
+                    format!("--filename={}", file.path().display()),
+                    "-o=json".into(),
+                ]);
+                let mut dry_run = args.clone();
+                dry_run.push("--dry-run=server".into());
+                self.run(&dry_run, Duration::from_secs(30))
+                    .context("Utility pod dry-run rejected")?;
+                self.run(&args, Duration::from_secs(30))
+                    .map(Response::Mutated)
+            }
+            Request::ViewConfig { .. } => bail!("View configuration requires an interface"),
             Request::Repos { browser, op } => {
                 self.report("Reading local repository...");
                 let output = crate::repos::execute(&browser, *op, |program, args, directory| {
@@ -1538,6 +1735,18 @@ impl Backend {
         kind: &str,
         namespaced: bool,
         api: &str,
+        on_page: impl FnMut(&[Value]) -> Result<()>,
+    ) -> Result<Value> {
+        self.read_filtered_api_list_pages(target, kind, namespaced, api, kind == "events", on_page)
+    }
+
+    fn read_filtered_api_list_pages(
+        &self,
+        target: &Target,
+        kind: &str,
+        namespaced: bool,
+        api: &str,
+        warning_events_only: bool,
         mut on_page: impl FnMut(&[Value]) -> Result<()>,
     ) -> Result<Value> {
         let namespace = if namespaced {
@@ -1567,9 +1776,10 @@ impl Backend {
             if !continuation.is_empty() {
                 query.append_pair("continue", &continuation);
             }
-            if kind == "events" {
+            if warning_events_only {
                 query.append_pair("fieldSelector", "type=Warning");
             }
+
             let mut args = scoped_args(target, false);
             args.extend(["get".into(), format!("--raw={path}?{}", query.finish())]);
             let output = match self.run(&args, Duration::from_secs(25)) {
@@ -1830,10 +2040,149 @@ fn capture(mut reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
     Ok((data, truncated))
 }
 
+fn diagnostic_request(
+    name: &str,
+    target: &Target,
+    kind: Kind,
+    subject: Option<&crate::rbac::Subject>,
+) -> Result<Request> {
+    Ok(match name {
+        "overview" => Request::Overview {
+            target: target.clone(),
+        },
+        "resources" => Request::Fetch {
+            target: target.clone(),
+            kind,
+        },
+        "events" => Request::Events {
+            target: target.clone(),
+            filter: crate::events::Filter::default(),
+        },
+        "metrics" => Request::Metrics {
+            target: target.clone(),
+            range: HistoryRange::Hour,
+        },
+        "rbac" => Request::Rbac {
+            target: target.clone(),
+            subject: subject
+                .context("Choose an RBAC subject before including RBAC diagnostics")?
+                .clone(),
+        },
+        _ => bail!("Unknown diagnostic selection '{name}'"),
+    })
+}
+
+pub fn response_value(response: Response) -> Result<Value> {
+    Ok(match response {
+        Response::Rows(rows) => serde_json::json!({"type":"rows","rows":rows}),
+        Response::Rbac(inventory) => serde_json::json!({"type":"rbac","inventory":inventory}),
+        Response::Diagnostics(bundle) => serde_json::json!({"type":"diagnostics","bundle":bundle}),
+        Response::Overview(overview) => serde_json::json!({"type":"overview","overview":overview}),
+        Response::Metrics(metrics) => serde_json::json!({"type":"metrics","metrics":metrics}),
+        Response::Argo(inventory) => {
+            let partial = inventory.partial();
+            serde_json::json!({"type":"argo","rows":inventory.rows,"partial":partial,"sources":inventory.sources})
+        }
+        Response::Namespaces(namespaces) => {
+            serde_json::json!({"type":"namespaces","namespaces":namespaces})
+        }
+        Response::Bootstrap { contexts, current } => {
+            serde_json::json!({"type":"bootstrap","contexts":contexts,"current":current})
+        }
+        Response::Text(text) | Response::Mutated(text) => {
+            serde_json::json!({"type":"text","text":text})
+        }
+        Response::Report { title, body } => {
+            serde_json::json!({"type":"report","title":title,"body":body})
+        }
+        _ => bail!("Response requires its interactive interface"),
+    })
+}
+
+fn write_private_json(value: &Value) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(&mut file, value)?;
+    file.flush()?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(unix)]
+    fn diagnostic_warnings_are_redacted_and_invalid_selection_precedes_collection() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let script = format!(
+            "printf 'read\\n' >> {}; printf 'Warning: token=synthetic-value\\n' >&2; printf '%s' '{{\"items\":[]}}'",
+            shell_quote(log.path().to_str().unwrap())
+        );
+        let (_dir, backend) = fake_backend(&script);
+        let request = |selected| Request::Diagnostics {
+            target: Target {
+                context: "chosen".into(),
+                namespace: None,
+            },
+            selected,
+            kind: Kind::Nodes,
+            subject: None,
+        };
+        let error = backend
+            .execute(request(vec!["resources".into(), "unknown".into()]))
+            .err()
+            .expect("Invalid selection must fail");
+        assert!(error.to_string().contains("unknown"));
+        assert!(std::fs::read(log.path()).unwrap().is_empty());
+        let reply = backend.execute(request(vec!["events".into()])).unwrap();
+        assert!(!reply.warnings.is_empty());
+        assert!(!reply.warnings.join("\n").contains("synthetic-value"));
+        let Response::Diagnostics(bundle) = reply.response else {
+            panic!("Expected diagnostic bundle")
+        };
+        assert!(
+            !serde_json::to_string(&bundle)
+                .unwrap()
+                .contains("synthetic-value")
+        );
+        assert!(bundle.warnings.join("\n").contains("[REDACTED]"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dedicated_events_include_normal_and_do_not_reuse_warning_selector() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let source = json!({"items":[
+            {"metadata":{"name":"normal","namespace":"payments","uid":"normal"},"type":"Normal","reason":"Scheduled","involvedObject":{"kind":"Pod","name":"api"}},
+            {"metadata":{"name":"warning","namespace":"payments","uid":"warning"},"type":"Warning","reason":"BackOff","involvedObject":{"kind":"Pod","name":"api"}}
+        ]});
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> {}; printf '%s' {}",
+            shell_quote(log.path().to_str().unwrap()),
+            shell_quote(&source.to_string())
+        );
+        let (_dir, backend) = fake_backend(&script);
+        let Response::Rows(rows) = backend
+            .execute(Request::Events {
+                target: Target {
+                    context: "chosen".into(),
+                    namespace: Some("payments".into()),
+                },
+                filter: crate::events::Filter::default(),
+            })
+            .unwrap()
+            .response
+        else {
+            panic!("Expected events")
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.status == "Normal"));
+        let args = std::fs::read_to_string(log.path()).unwrap();
+        assert!(args.contains("/api/v1/namespaces/payments/events?"));
+        assert!(!args.contains("fieldSelector"));
+    }
 
     #[test]
     fn utility_preparation_does_not_read_or_mutate_a_cluster_resource() {

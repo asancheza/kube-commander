@@ -1,6 +1,6 @@
 # Kube Commander
 
-A Kubernetes explorer written in Rust: a two-pane TUI inspired by Midnight Commander and a local web interface. Both share the same `kubectl` backend, with Metrics Server support and optional Prometheus/Grafana integration. No CDNs, telemetry, or JavaScript dependencies.
+A Kubernetes explorer written in Rust: a two-pane TUI inspired by Midnight Commander, a local web interface, and read-only CLI queries. All share the same `kubectl` backend, with Metrics Server support and optional Prometheus/Grafana integration. No CDNs, telemetry, or JavaScript dependencies.
 
 ## In action
 
@@ -118,14 +118,16 @@ Private configuration lives on the machine running the application, not in Kuber
 | Setting | Default / startup option | Reference |
 |---|---|---|
 | Personal, global, and cluster bookmarks | `links.json`; override with `--links-config PATH` | [Custom links guide](docs/custom-links.md) |
-| TUI table columns | `views.yaml`; override with `--views-config PATH` | [Configurable views](#configurable-views-tui) |
+| Resource/metric columns and sorting | `views.yaml`; override with `--views-config PATH` | [Configurable views](#configurable-views-tui) |
+| TUI preferences | `preferences.json`; saved theme, columns, sorting, inspector, command-log visibility and split mode | [Themes and command log](#themes-and-command-log-tui) |
+| Optional node compute prices | `costs.json`; override with `--costs-config PATH` | [Node cost estimates](#node-cost-estimates) |
 | Node SSH/bastion routes | `ssh.json`; override with `--ssh-config PATH` | [Node SSH](#node-ssh) |
-| TUI palette | `--theme dark`; Shift+T previews other themes | [Themes and command log](#themes-and-command-log-tui) |
+| TUI palette | Linear by default; `--theme linear-light` for light mode; Shift+T previews other themes | [Themes and command log](#themes-and-command-log-tui) |
 | Local web appearance | Light/Dark header button; choice saved in this browser | [Local web interface](#local-web-interface) |
 | Local repository catalog | Working directory; `--repos --repos-dir PATH` skips cluster selection | [Repository manager](#local-repository-manager) |
 | External editor | `$EDITOR`; Vim when unset | [Repository manager](#local-repository-manager) |
 
-Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. Create/edit files outside the repository and restart to reload them. The application does not save bookmarks, SSH routes, column configuration, or interactive TUI theme changes. Links, SSH, TUI palette selection, configurable views, repository management, and embedded terminals are TUI features; their TUI-only options cannot be combined with `--web`. The local web interface has its own Light/Dark control.
+Missing default configuration files are optional; a missing explicitly supplied path or invalid configuration is an error. **Ctrl+R** reloads TUI views without restarting and preserves the previous configuration on failure. Web **View settings** validates edited YAML/JSON or reloads the configured file. Columns, sorting and panel settings persist locally; web preferences use browser storage. Bookmarks, SSH routes and price files still require restart. SSH, bookmarks, repository management, terminals and `--theme` remain TUI-only; `--views-config` also works with web and CLI.
 
 ## Features
 
@@ -139,13 +141,71 @@ Missing default configuration files are optional; a missing explicitly supplied 
 | Metrics | CPU/RAM by node, namespace, and pod; Prometheus history and a Grafana link |
 | Argo | Read-only Applications sync/health, ApplicationSet controller conditions, and Workflow phases/details |
 | Quotas | Namespace ResourceQuota limits and usage, structured editing, review, and guarded updates |
+| Events | Dedicated Normal/Warning browser with namespace, resource, reason and seconds-lookback filters |
+| RBAC | Read-only user/group/service-account tracing through bindings, roles and effective grant rules |
 | Explorer (TUI) | CRDs and served custom resources, Jobs, CronJobs, Services, PVCs, PVs, and StorageClasses |
 | Network (TUI) | Namespace-scoped hostnames/routes, Services, EndpointSlices, policies, and DNS/Envoy/Contour component evidence; read-only backend tracing |
 | Repositories (TUI) | Local Git repository discovery, file previews, external editing, diffs, and explicitly confirmed file/Git/PR actions |
 | Custom links (TUI) | Personal/global/context bookmarks, loaded HTTPProxy links, and explicit default-browser opening |
-| Terminals and utility pods (TUI) | Local/SSH/exec/forward tabs and explicitly confirmed BusyBox pod creation |
+| Utility pods | BusyBox/Netshoot presets with tool/permission explanations; confirmed creation in web and create/attach sessions in TUI |
 
-The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Each group count refers to the sample of the 20 most recent Warning events, not the cluster's historical total. Arrow keys select a group, Enter opens the warning, and F3 opens the complete JSON snapshot.
+The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Left/Right selects a health card; Enter opens its resource list. Up/Down selects a warning group; Enter opens that warning. Web cards have direct resource-list buttons. Each warning-group count describes the latest-20 sample, not historical cluster totals; F3 opens the full snapshot.
+
+### Events and RBAC explorers
+
+Use **Shift+E** for Events and **Shift+B** for RBAC, then **Shift+F** to edit filters or the subject. Both have dedicated web navigation/forms and CLI commands. Namespace scope uses the normal namespace control. Events normalize repeated observations, sort newest first, and support case-insensitive resource/reason substrings. A time window excludes events with unknown/future observation times. Kubernetes events expire; this is not an audit log.
+
+RBAC reads Roles, ClusterRoles, RoleBindings and ClusterRoleBindings with your current credentials, not impersonation. Supply user groups explicitly; service accounts use their explicit namespace and known Kubernetes identity/groups. Inspect complete rules, binding evidence, resource-name restrictions, non-resource URLs and aggregated roles. Missing sources/roles have warnings, not guessed permissions. **These grants are not a full authorization decision**: ABAC, authorization webhooks, admission and changing cluster state can differ.
+
+### Noninteractive CLI and diagnostics
+
+The CLI is read-only, requires an explicit context for cluster queries, and supports table/JSON output. `info` reads local metadata only; demo and benchmark never contact Kubernetes.
+
+```bash
+kube-commander info
+kube-commander get pods --context staging -n payments --sort RESTARTS --descending
+kube-commander get nodes --demo --output json
+kube-commander overview --context staging --output json
+kube-commander metrics --context staging
+kube-commander events --context staging -n payments --event-type Warning --reason BackOff --since-seconds 3600
+kube-commander rbac --context staging --subject-kind User --subject alice --groups developers,oncall
+kube-commander rbac --context staging --subject-kind ServiceAccount --subject default --subject-namespace payments
+kube-commander logs gateway --context staging -n payments
+```
+
+**Shift+D** in TUI or **Diagnostics** in web selects `info`, `overview`, `resources`, `events`, `rbac`, `config`, and/or `metrics`. RBAC requires a selected subject. Review the redacted JSON preview before typing `EXPORT` in TUI or acknowledging review before browser download. Nothing is uploaded. Export is bounded to 8 MiB; TUI/CLI create a new private file and refuse overwrite. A failed source is explicit; deselect it if unavailable. No kubeconfig contents or logs are collected. Structured credentials, environment values, annotations and common textual/URL credential patterns are redacted, but **arbitrary messages can still contain sensitive information**.
+
+```bash
+# Preview first; review before running the explicitly confirmed export
+kube-commander diagnostics --demo --select info,events --output json
+kube-commander diagnostics --demo --select info,events --file diagnostics.json --confirm-export
+# Synthetic local measurements, not a live cluster benchmark
+kube-commander benchmark --resources 10000 --iterations 5 --output json
+```
+
+Benchmark reports p50/p95 TUI rendering latency at 150x45 cells, process RSS, actual production-backend pagination against local fixtures, and cancellation latency against a slow local fixture. Resource count is bounded to 1,000-100,000 and iterations to 1-30. The fixture runner requires Unix. Missing RSS is reported as unavailable, and hardware, real API latency, authentication and network costs are not inferred.
+
+All features in these sections are **source-development changes**, not part of the published v0.1.0 binary.
+
+### Node cost estimates
+
+Nodes show configured hourly/monthly compute estimates and price source/date in the inspector. No matching price means **N/A**, never an invented zero. This is not actual spending or OpenCost integration. Monthly estimates use 730 hours and exclude storage, traffic, discounts and actual billing.
+
+Example `costs.json` (illustrative rates, replace with approved pricing):
+
+```json
+{
+  "currency": "USD",
+  "source": "Manually configured example",
+  "as_of": "2026-01-01T00:00:00Z",
+  "rates": [
+    {"node": "worker-a", "hourly": 0.5},
+    {"instance_type": "example.large", "spot": false, "hourly": 0.25}
+  ]
+}
+```
+
+Node-specific rules outrank instance-type rules. Instance type uses `node.kubernetes.io/instance-type`; optional Spot matching uses `karpenter.sh/capacity-type`. Unknown capacity cannot match a Spot-specific price. Rates must be finite/nonnegative, unique, sourced and dated.
 
 **Cluster info** appears above detected components in the TUI and near the top of
 the web Overview. It shows the selected context, its cluster name from the
@@ -190,6 +250,7 @@ start with `cargo run -- --views-config /path/to/views.yaml --demo`.
 views:
   v1/pods:
     columns: [NAME, NAMESPACE, STATUS, READY, RESTARTS, NODE, AGE]
+    sort: {column: RESTARTS, descending: true}
   v1/nodes:
     columns: [NAME, STATUS, VERSION, INTERNAL_IP]
   apps/v1/deployments:
@@ -238,22 +299,27 @@ are expanded; arrays and objects display `[array]` and `{object}`. Missing,
 null, or inapplicable values display `-`; AGE also displays `-` for an invalid
 or future timestamp.
 
-Configuration is local, loaded once at startup, and shared by both split panes.
-Restart after editing. This changes presentation only: it does not fetch more
-resources, change filtering/selection, alter Overview cards, or configure the
-repository browser, inspector, terminals, or web interface. Configured widths
+Configuration is local and inherited by new split panes. **Ctrl+R** reloads the
+active TUI view configuration, retaining old configuration on failure; it is not
+a cluster query. Web **View settings** supports validated editing and file reload.
+**Ctrl+S** opens TUI ascending/descending sorting; web table headers toggle it.
+Comparisons are numeric-aware, including numbered names and numeric custom fields.
+Sorting/reload preserve the selected UID. Configured widths
 adapt proportionally to the available space; narrow panes may truncate cell
 text, so choose fewer columns or enlarge the terminal.
 
-This is not a full K9s `views.yaml` importer: sorting, `sortColumn`, `AGE|RW`,
-plugins, and shell commands are not supported. Existing sort behavior remains
-unchanged. Files are limited to 64 KiB and each entry to 1-16 uniquely named
+This is not a full K9s `views.yaml` importer: `sortColumn`, `AGE|RW`,
+plugins, and shell commands are not supported. Optional `sort` uses a displayed
+column header and `descending` boolean; Events/RBAC use `events` and `rbac` keys.
+Files are limited to 64 KiB and each entry to 1-16 uniquely named
 columns. Unknown options/columns, invalid paths, and duplicate view names are
 startup errors rather than silently ignored configuration.
 
 ### Themes and command log (TUI)
 
-Press **Shift+T** outside terminal/form/filter input to choose **Dark**, **Light**, **Dracula**, **Gruvbox**, **Tokyo Night**, **Catppuccin Mocha**, **Catppuccin Latte**, **Rose Pine**, or **Nord**. Arrows or Tab preview immediately; Enter keeps the selection and Esc restores the previous theme. Each split view can use a different theme; a new right view inherits the left theme. Embedded terminal contents keep their original colors, including ANSI output. The selection lasts for the session; start with `cargo run -- --theme tokyo-night` or `cargo run -- --theme catppuccin-mocha` to choose a startup theme (default: `dark`). Other CLI values are `light`, `dracula`, `gruvbox`, `catppuccin-latte`, `rose-pine`, and `nord`. Palettes adapt the named styles for readable UI text; Latte provides another light option.
+Press **Shift+T** outside terminal/form/filter input to choose **Linear**, **Linear Light**, **Dark**, **Light**, **Dracula**, **Gruvbox**, **Tokyo Night**, **Catppuccin Mocha**, **Catppuccin Latte**, **Rose Pine**, or **Nord**. **Linear is the default**, using the same near-black surfaces, neutral text, and violet accent as the website and local web UI; Linear Light matches their light palette. The original nine themes remain available. Arrows or Tab preview immediately; Enter keeps the selection and Esc restores the previous theme. Each split view can use a different theme; a new right view inherits the left theme. Embedded terminal contents keep their original colors, including ANSI output. Confirmed theme changes are saved locally; start with `cargo run -- --theme linear-light`, `cargo run -- --theme dark`, or another named palette to override the default. Other CLI values are `linear`, `light`, `dracula`, `gruvbox`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `rose-pine`, and `nord`. Palettes adapt the named styles for readable UI text.
+
+The new default and Linear palettes are source changes, not part of the published v0.1.0 binary.
 
 Press **Ctrl+L** outside terminal/form/filter input to toggle a compact command log below the main area. Each view retains the latest 100 application command attempts in memory, including while the panel is hidden. It shows a UTC timestamp, elapsed duration, a command preview, and `RUN`, `OK`, `ERROR`, `CANCEL`, `TIMEOUT`, or `STOPPED`. The panel follows the newest entries; it is not a persistent audit log. Backend `kubectl`, Git, and `gh` invocations and managed terminal sessions are covered. Known sensitive arguments, mutation payloads, commit/PR text, URLs, and pagination query values are redacted; SSH route/remote-command arguments and local-shell input are omitted. Output, environment values, credential-plugin internals, external editors/browser launches, and Prometheus HTTP requests are not logged. Arbitrary names/paths can still appear in previews; review before sharing. Ctrl+L retains its normal shell behavior with terminal focus.
 
@@ -408,9 +474,11 @@ Press `p` to configure a TCP port-forward. A selected pod or Service prefills th
 
 Context and namespace are explicit process arguments and remain fixed when you switch the main view. Existing forwards stay alive while you browse. Exec/forward tabs, including successful exits, remain visible until explicitly closed with `Ctrl+]` or F9 → Delete. Closing or quitting stops/reaps the managed local kubectl process; this is not a guarantee that arbitrary commands already started inside a container are terminated. Both features are disabled in demo mode and unavailable through the web API.
 
-### BusyBox utility pods (TUI)
+### BusyBox and Netshoot utility pods
 
-Use **Space/F2 → Create utility pod (BusyBox)**, including on an empty resource list. Select a live context first. The form prefills the selected object's namespace (or selected Namespace), otherwise the current namespace or explicit `default`. Edit the namespace, randomly generated name, and image; type **RUN** in the confirmation field and press **Ctrl+S** to create and attach. Esc cancels without creating anything. Creation is disabled in demo mode and unavailable through the web API. It requires your existing RBAC permissions and remains subject to registry, admission, and PodSecurity policies; failures stay visible in the UTILITY tab.
+In TUI, use **Space/F2 → Create utility pod (BusyBox)**, including on an empty resource list. Select a live context first. The form prefills the selected object's namespace (or selected Namespace), otherwise the current namespace or explicit `default`. F2 inside the form cycles BusyBox/Netshoot presets with tool/permission explanations. Edit namespace, name and image; type **RUN** and press **Ctrl+S** to create and attach. Esc cancels. Demo never creates pods. Registry, RBAC, admission and PodSecurity failures stay visible in the UTILITY tab.
+
+Web Pods offers separately confirmed creation, not terminal attachment. Exact namespace/name confirmation and server dry-run precede creation. Open a shell separately with `kubectl --context CONTEXT -n NAMESPACE exec -it POD_NAME -- /bin/sh` (requires `pods/exec`). Delete the pod explicitly afterward.
 
 The default image is `busybox:1.37`, with `/bin/sh -i`, `wget`, and `nslookup` (not `curl`). Use an organization-approved image containing `/bin/sh` if required. For example, inside the pod:
 
@@ -518,6 +586,12 @@ The application uses your credentials' existing permissions; it does not install
 
 ### Local web interface
 
+The web interface uses compact navigation, a table-first resource view, and an
+adjacent inspector, with near-black dark surfaces, neutral white/light-gray
+surfaces, and a restrained indigo accent for focus, links, and charts.
+The documentation uses contrasting neutral primary buttons.
+Green, amber, and red retain their operational status meanings.
+
 Use the header's **sun/moon icon** to change the web palette; its tooltip and
 accessible label describe the available action.
 It follows your system preference until you choose explicitly, then remembers
@@ -554,6 +628,14 @@ node --check web/app.js
 Tests run offline: state modeling, command arguments and action safeguards, errors/timeouts using a fake executable, TUI navigation/rendering and the local web API, Kubernetes quantities, partial metric coverage, pagination beyond 4 MiB, and Prometheus queries against a local mock HTTP server. They neither require nor contact a cluster.
 
 Layout: `src/model.rs` parses resources; `src/backend.rs` wraps `kubectl`; `src/app.rs` and `src/ui.rs` implement the TUI; `src/web.rs` serves the API and the assets in `web/`; `src/metrics.rs` models metrics; and `src/prometheus.rs` queries historical data. `Cargo.lock` pins dependencies.
+
+Web appearance tokens live in `web/app.css`; the documentation shares its
+palette through `docs/site.css`, with landing-page layout in `docs/landing.css`.
+The local web assets are embedded at build time: rebuild after changing them.
+The website and local web interface use the same self-hosted Inter variable
+font, distributed under its [SIL Open Font License](docs/Inter-LICENSE.txt).
+The binary embeds both the font and its license; the latter is available at
+`/Inter-LICENSE.txt` on the local web server. No external font requests are made.
 
 MIT license.
 

@@ -1,8 +1,21 @@
 use ratatui::{Frame, layout::Rect, style::Color};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum Theme {
     #[default]
+    Linear,
+    LinearLight,
     Dark,
     Light,
     Dracula,
@@ -30,7 +43,9 @@ pub const BASE: [Color; 12] = [
 ];
 
 impl Theme {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
+        Self::Linear,
+        Self::LinearLight,
         Self::Dark,
         Self::Light,
         Self::Dracula,
@@ -44,6 +59,8 @@ impl Theme {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Linear => "Linear",
+            Self::LinearLight => "Linear Light",
             Self::Dark => "Dark",
             Self::Light => "Light",
             Self::Dracula => "Dracula",
@@ -58,6 +75,34 @@ impl Theme {
 
     fn palette(self) -> [Color; 12] {
         let colors = match self {
+            Self::Linear => [
+                (8, 9, 10),
+                (15, 16, 17),
+                (35, 37, 42),
+                (247, 248, 248),
+                (138, 143, 152),
+                (113, 112, 255),
+                (228, 182, 108),
+                (35, 35, 38),
+                (24, 24, 47),
+                (120, 201, 150),
+                (48, 39, 25),
+                (130, 143, 255),
+            ],
+            Self::LinearLight => [
+                (255, 255, 255),
+                (251, 251, 251),
+                (230, 230, 230),
+                (40, 42, 48),
+                (96, 100, 108),
+                (89, 101, 191),
+                (138, 86, 9),
+                (235, 235, 235),
+                (240, 241, 250),
+                (38, 118, 68),
+                (255, 245, 227),
+                (89, 101, 191),
+            ],
             Self::Dark => return BASE,
             Self::Light => [
                 (240, 244, 248),
@@ -206,7 +251,7 @@ mod tests {
 
     #[test]
     fn palettes_change_ui_but_preserve_terminal_rgb_and_other_pane() {
-        for theme in Theme::ALL.into_iter().skip(1) {
+        for theme in Theme::ALL.into_iter().filter(|theme| *theme != Theme::Dark) {
             let mut terminal = Terminal::new(TestBackend::new(8, 3)).unwrap();
             terminal
                 .draw(|frame| {
@@ -222,6 +267,30 @@ mod tests {
             assert_eq!(buffer[(0, 0)].fg, theme.palette()[5]);
             assert_eq!(buffer[(1, 1)].fg, BASE[5]);
             assert_eq!(buffer[(4, 0)].bg, BASE[1]);
+        }
+    }
+
+    #[test]
+    fn linear_themes_translate_ui_surfaces_and_preserve_terminal_ansi() {
+        for theme in [Theme::Linear, Theme::LinearLight] {
+            let mut terminal = Terminal::new(TestBackend::new(8, 3)).unwrap();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Block::default().style(Style::default().fg(BASE[3]).bg(BASE[0])),
+                        frame.area(),
+                    );
+                    frame.buffer_mut()[(1, 1)].fg = Color::Indexed(2);
+                    frame.buffer_mut()[(1, 1)].bg = BASE[0];
+                    theme.apply(frame, Rect::new(0, 0, 4, 3), Some(Rect::new(1, 1, 2, 1)));
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(0, 0)].bg, theme.palette()[0]);
+            assert_eq!(buffer[(0, 0)].fg, theme.palette()[3]);
+            assert_eq!(buffer[(1, 1)].fg, Color::Indexed(2));
+            assert_eq!(buffer[(1, 1)].bg, BASE[0]);
+            assert_eq!(buffer[(4, 0)].bg, BASE[0]);
         }
     }
 }

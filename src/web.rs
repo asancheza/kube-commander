@@ -19,6 +19,9 @@ use crate::backend::{self, Backend, Request, Response};
 use crate::prometheus;
 
 pub struct Options {
+    pub views: crate::views::Config,
+    pub views_path: Option<PathBuf>,
+    pub costs: crate::cost::Config,
     pub kubeconfig: Option<PathBuf>,
     pub context: Option<String>,
     pub namespace: Option<String>,
@@ -29,6 +32,7 @@ pub struct Options {
 }
 
 struct WebState {
+    views: std::sync::Mutex<crate::views::Config>,
     options: Options,
     token: String,
     gate: Arc<Semaphore>,
@@ -38,6 +42,7 @@ fn router(options: Options) -> Router {
     let bytes: [u8; 32] = rand::random();
     let token = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let state = Arc::new(WebState {
+        views: std::sync::Mutex::new(options.views.clone()),
         options,
         token,
         gate: Arc::new(Semaphore::new(1)),
@@ -46,6 +51,8 @@ fn router(options: Options) -> Router {
         .route("/", get(index))
         .route("/app.js", get(script))
         .route("/app.css", get(styles))
+        .route("/InterVariable.woff2", get(font))
+        .route("/Inter-LICENSE.txt", get(font_license))
         .route("/api/command", post(command))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -134,6 +141,23 @@ async fn styles() -> impl IntoResponse {
     )
 }
 
+async fn font() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "font/woff2")],
+        include_bytes!("../docs/InterVariable.woff2").as_slice(),
+    )
+}
+
+async fn font_license() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        include_str!("../docs/Inter-LICENSE.txt"),
+    )
+}
+
 #[derive(Deserialize)]
 struct Envelope {
     request: Request,
@@ -179,6 +203,78 @@ async fn command(
     {
         *preferred = state.options.context.clone();
     }
+    if let Request::ViewConfig { reload, source } = &envelope.request {
+        if *reload && source.is_some() {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Choose reload or new configuration, not both",
+            );
+        }
+        let next = if let Some(source) = source {
+            crate::views::Config::parse(source).map(Some)
+        } else if *reload {
+            crate::views::Config::load(state.options.views_path.as_deref()).map(Some)
+        } else {
+            Ok(None)
+        };
+        let next = match next {
+            Ok(value) => value,
+            Err(error) => {
+                return self::error(
+                    StatusCode::BAD_REQUEST,
+                    format!("{error:#}; previous configuration retained"),
+                );
+            }
+        };
+        let Ok(mut current) = state.views.lock() else {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Views state unavailable");
+        };
+        if let Some(next) = next {
+            *current = next;
+        }
+        return match serde_yaml_ng::to_string(&*current) {
+            Ok(source) => {
+                Json(json!({"type":"config","views":*current,"source":source})).into_response()
+            }
+            Err(error) => self::error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        };
+    }
+    if let Request::UtilityPod {
+        target,
+        name,
+        preset,
+    } = &envelope.request
+    {
+        if let Err(error) = crate::utility::manifest(target, name, *preset) {
+            return self::error(StatusCode::BAD_REQUEST, error.to_string());
+        }
+        if envelope.confirmation.as_deref()
+            != Some(format!("{}/{name}", target.namespace.as_deref().unwrap_or("")).as_str())
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Confirm the exact namespace/new-pod-name",
+            );
+        }
+        if state.options.demo {
+            return error(StatusCode::FORBIDDEN, "Mutations are disabled in demo mode");
+        }
+        eprintln!(
+            "Utility pod requested: context={} namespace={} name={name}",
+            target.context,
+            target.namespace.as_deref().unwrap_or("")
+        );
+    }
+    let row_kind = match &envelope.request {
+        Request::Fetch { kind, .. } => Some(*kind),
+        _ => None,
+    };
+    let row_key = match &envelope.request {
+        Request::Events { .. } => "events".into(),
+        Request::Rbac { .. } => "rbac".into(),
+        Request::Fetch { kind, .. } => kind.resource().to_owned(),
+        _ => String::new(),
+    };
     if let Request::Mutate {
         target,
         kind,
@@ -237,6 +333,14 @@ async fn command(
     match result {
         Ok(Ok(reply)) => {
             let mut value = match reply.response {
+                Response::Rbac(mut inventory) => {
+                    let Ok(config) = state.views.lock() else {
+                        return error(StatusCode::INTERNAL_SERVER_ERROR, "Views state unavailable");
+                    };
+                    config.sort_rows("rbac", &mut inventory.rows, None);
+                    json!({"type":"rbac","rows":inventory.rows,"inventory":inventory,"warnings":inventory.warnings})
+                }
+                Response::Diagnostics(bundle) => json!({"type":"diagnostics","bundle":bundle}),
                 Response::Argo(inventory) => {
                     let partial = inventory.partial();
                     json!({"type":"argo","rows":inventory.rows,"sources":inventory.sources,"partial":partial})
@@ -252,12 +356,37 @@ async fn command(
                 | Response::Relations { .. } => {
                     return error(StatusCode::BAD_REQUEST, "Requested feature is TUI-only");
                 }
-                Response::Bootstrap { contexts, current } => json!({
-                    "type":"bootstrap", "contexts":contexts, "current":current,
-                    "namespace":state.options.namespace, "demo":state.options.demo,
-                    "refresh_seconds":state.options.refresh_seconds,
-                }),
-                Response::Rows(rows) => json!({"type":"rows","rows":rows}),
+                Response::Bootstrap { contexts, current } => {
+                    let Ok(views) = state.views.lock() else {
+                        return error(StatusCode::INTERNAL_SERVER_ERROR, "Views state unavailable");
+                    };
+                    json!({"type":"bootstrap", "contexts":contexts, "current":current,
+                        "namespace":state.options.namespace, "demo":state.options.demo,
+                        "refresh_seconds":state.options.refresh_seconds,"views":*views,
+                        "presets":[{"name":"busybox","image":crate::utility::Preset::Busybox.image(),"description":crate::utility::Preset::Busybox.description()},
+                            {"name":"netshoot","image":crate::utility::Preset::Netshoot.image(),"description":crate::utility::Preset::Netshoot.description()}]})
+                }
+                Response::Rows(mut rows) => {
+                    if row_kind == Some(crate::model::Kind::Nodes) {
+                        state.options.costs.apply(&mut rows);
+                    }
+                    let Ok(config) = state.views.lock() else {
+                        return error(StatusCode::INTERNAL_SERVER_ERROR, "Views state unavailable");
+                    };
+                    if let Some(kind) = row_kind {
+                        let ty = crate::custom::Type {
+                            group: String::new(),
+                            version: "v1".into(),
+                            plural: kind.resource().into(),
+                            kind: "Resource".into(),
+                            namespaced: kind.namespaced(),
+                        };
+                        crate::views::sort_resources(config.resource(kind, &ty), &mut rows, None);
+                    } else {
+                        config.sort_rows(&row_key, &mut rows, None);
+                    }
+                    json!({"type":"rows","rows":rows,"views":*config})
+                }
                 Response::Overview(overview) => json!({"type":"overview","overview":overview}),
                 Response::Metrics(metrics) => json!({"type":"metrics","metrics":metrics}),
                 Response::Namespaces(namespaces) => {
@@ -266,7 +395,15 @@ async fn command(
                 Response::Text(text) => json!({"type":"text","text":text}),
                 Response::Mutated(text) => json!({"type":"mutated","text":text}),
             };
-            value["warnings"] = json!(reply.warnings);
+            let mut warnings = reply.warnings;
+            if let Some(existing) = value["warnings"].as_array() {
+                warnings.extend(
+                    existing
+                        .iter()
+                        .filter_map(|w| w.as_str().map(str::to_owned)),
+                );
+            }
+            value["warnings"] = json!(warnings);
             Json(value).into_response()
         }
         Ok(Err(failure)) => error(StatusCode::BAD_GATEWAY, format!("{failure:#}")),
@@ -289,6 +426,9 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            views: crate::views::Config::default(),
+            views_path: None,
+            costs: crate::cost::Config::default(),
             kubeconfig: None,
             context: None,
             namespace: None,
@@ -344,6 +484,128 @@ mod tests {
         app.oneshot(request.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_explorers_apply_filters_and_return_complete_rbac_evidence() {
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let target = json!({"context":"demo-europe","namespace":null});
+        for event_type in ["Normal", "Warning"] {
+            let response=post_request(app.clone(),&token,json!({"request":{"op":"events","target":target,
+                "filter":{"event_type":event_type,"resource":null,"reason":null,"since_seconds":null}}}),None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap())
+                    .unwrap();
+            let rows = body["rows"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|r| r["status"] == event_type));
+        }
+        let response = post_request(
+            app,
+            &token,
+            json!({"request":{"op":"rbac","target":target,
+            "subject":{"kind":"User","name":"alice","namespace":null,"groups":["developers"]}}}),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap())
+                .unwrap();
+        assert!(!body["rows"].as_array().unwrap().is_empty());
+        assert!(body["rows"].to_string().contains("verbs"));
+        assert!(!body["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn configuration_validation_preserves_previous_views_and_utility_needs_confirmation() {
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let valid = "views:\n  v1/nodes:\n    columns: [NAME, STATUS]\n    sort: {column: NAME, descending: true}\n";
+        let body = |source| json!({"request":{"op":"view_config","reload":false,"source":source}});
+        assert_eq!(
+            post_request(app.clone(), &token, body(Some(valid)), None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            post_request(
+                app.clone(),
+                &token,
+                body(Some("views: {nodes: {columns: [UNKNOWN]}}")),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = post_request(app.clone(), &token, body(None), None).await;
+        let config: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            config["views"]["views"]["v1/nodes"]["sort"]["descending"],
+            true
+        );
+        let mut request = json!({"request":{"op":"utility_pod","target":{"context":"demo-europe","namespace":"tools"},"name":"debug","preset":"netshoot"}});
+        assert_eq!(
+            post_request(app.clone(), &token, request.clone(), None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        request["confirmation"] = json!("tools/debug");
+        assert_eq!(
+            post_request(app, &token, request, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_font_and_license_are_local_only() {
+        for (path, content_type, asset) in [
+            (
+                "/InterVariable.woff2",
+                "font/woff2",
+                include_bytes!("../docs/InterVariable.woff2").as_slice(),
+            ),
+            (
+                "/Inter-LICENSE.txt",
+                "text/plain; charset=utf-8",
+                include_str!("../docs/Inter-LICENSE.txt").as_bytes(),
+            ),
+        ] {
+            for (host, expected) in [
+                ("127.0.0.1:7878", StatusCode::OK),
+                ("evil.example:7878", StatusCode::FORBIDDEN),
+            ] {
+                let response = router(options())
+                    .oneshot(
+                        TestRequest::builder()
+                            .uri(path)
+                            .header("host", host)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+                if expected == StatusCode::OK {
+                    assert_eq!(response.headers()["content-type"], content_type);
+                    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+                    assert_eq!(
+                        to_bytes(response.into_body(), 1_000_000)
+                            .await
+                            .unwrap()
+                            .as_ref(),
+                        asset
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

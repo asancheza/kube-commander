@@ -1,19 +1,27 @@
 mod app;
 mod argo;
 mod backend;
+mod benchmark;
 mod clipboard;
 mod command_log;
+mod commands;
 mod components;
 mod config;
+mod cost;
 mod custom;
+mod diagnostics;
+mod events;
+mod info;
 mod inspector;
 mod links;
 mod metrics;
 mod model;
 mod network;
 mod operations;
+mod preferences;
 mod prometheus;
 mod quota;
+mod rbac;
 mod relations;
 mod repos;
 mod sessions;
@@ -21,6 +29,7 @@ mod ssh;
 mod ssh_terminal;
 mod theme;
 mod ui;
+mod utility;
 mod views;
 mod web;
 
@@ -31,7 +40,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
     execute,
@@ -42,8 +51,16 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<commands::Command>,
+    /// Noninteractive command output
+    #[arg(short = 'o', long, global = true, value_enum, default_value_t = commands::Output::Table)]
+    output: commands::Output,
+    /// Optional node compute-price configuration (costs.json by default)
+    #[arg(long, global = true)]
+    costs_config: Option<PathBuf>,
     /// TUI color theme (Shift+T opens the live selector)
-    #[arg(long, value_enum, default_value_t = theme::Theme::Dark, conflicts_with = "web")]
+    #[arg(long, value_enum, default_value_t = theme::Theme::Linear, conflicts_with = "web")]
     theme: theme::Theme,
     /// Start in the local repository manager without selecting a Kubernetes context
     #[arg(long, conflicts_with_all = ["web", "demo"])]
@@ -52,19 +69,19 @@ struct Cli {
     #[arg(long, conflicts_with = "web")]
     repos_dir: Option<PathBuf>,
     /// Kubeconfig file (otherwise kubectl uses KUBECONFIG / ~/.kube/config)
-    #[arg(long)]
+    #[arg(long, global = true)]
     kubeconfig: Option<PathBuf>,
     /// Explicit initial context; omit to choose before connecting (does not modify kubeconfig)
-    #[arg(long)]
+    #[arg(long, global = true)]
     context: Option<String>,
     /// Initial namespace (defaults to all namespaces)
-    #[arg(short, long, conflicts_with = "all_namespaces")]
+    #[arg(short, long, global = true, conflicts_with = "all_namespaces")]
     namespace: Option<String>,
     /// Explicitly start with all namespaces
-    #[arg(short = 'A', long)]
+    #[arg(short = 'A', long, global = true)]
     all_namespaces: bool,
     /// Offline sample data; never calls kubectl
-    #[arg(long)]
+    #[arg(long, global = true)]
     demo: bool,
     /// Automatic refresh interval
     #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(5..))]
@@ -81,8 +98,8 @@ struct Cli {
     /// Personal and context-specific browser links (default: ~/.config/kube-commander/links.json)
     #[arg(long, conflicts_with = "web")]
     links_config: Option<PathBuf>,
-    /// TUI table columns (default: ~/.config/kube-commander/views.yaml)
-    #[arg(long, conflicts_with = "web")]
+    /// Resource/metric columns and sorting (default: ~/.config/kube-commander/views.yaml)
+    #[arg(long, global = true)]
     views_config: Option<PathBuf>,
     #[command(flatten)]
     prometheus: prometheus::PrometheusArgs,
@@ -131,6 +148,8 @@ impl Panes {
                 }
                 self.split = !self.split;
                 self.active = if self.split { 1 } else { 0 };
+                self.apps[0].preferences.split = self.split;
+                self.apps[0].save_preferences();
             }
             KeyCode::F(11) if self.split => self.active = 1 - self.active,
             _ => {
@@ -146,15 +165,79 @@ impl Panes {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let explicit_theme =
+        matches.value_source("theme") == Some(clap::parser::ValueSource::CommandLine);
+    let cli = Cli::from_arg_matches(&matches)?;
+    ensure!(
+        cli.command.is_none() || (!cli.web && !cli.repos),
+        "CLI commands cannot start a TUI/web session"
+    );
+    let preferences_path = config::default_path("preferences.json");
+    let prefs = preferences::Preferences::load(preferences_path.as_deref())?;
+    let theme = if explicit_theme {
+        cli.theme
+    } else {
+        prefs.theme.unwrap_or(cli.theme)
+    };
+    if matches!(&cli.command, Some(commands::Command::Info)) {
+        let mut snapshot = info::snapshot(cli.kubeconfig.as_deref(), theme);
+        for (key, path) in [
+            ("views", cli.views_config.as_ref()),
+            ("costs", cli.costs_config.as_ref()),
+            ("ssh", cli.ssh_config.as_ref()),
+            ("links", cli.links_config.as_ref()),
+        ] {
+            if let Some(path) = path {
+                snapshot["configuration"][key] = serde_json::json!(path.display().to_string());
+            }
+        }
+        return commands::print_value(&snapshot, cli.output, None);
+    }
+    if let Some(commands::Command::Benchmark {
+        resources,
+        iterations,
+    }) = &cli.command
+    {
+        return commands::print_value(
+            &serde_json::to_value(benchmark::run(*resources, *iterations)?)?,
+            cli.output,
+            None,
+        );
+    }
     let prometheus = prometheus::Config::new(cli.prometheus)?;
     let ssh_config = ssh::Config::load(cli.ssh_config.as_deref())?;
     let links_config = links::Config::load(cli.links_config.as_deref())?;
-    let views_config = if cli.web {
-        views::Config::default()
-    } else {
-        views::Config::load(cli.views_config.as_deref())?
-    };
+    let views_file = cli
+        .views_config
+        .clone()
+        .or_else(|| config::default_path("views.yaml"));
+    let views_config =
+        if cli.views_config.is_some() || views_file.as_ref().is_some_and(|p| p.exists()) {
+            views::Config::load(cli.views_config.as_deref())?
+        } else {
+            prefs.views.clone()
+        };
+    let costs = cost::Config::load(cli.costs_config.as_deref())?;
+    if let Some(command) = cli.command {
+        ensure!(
+            !cli.web && !cli.repos,
+            "CLI commands cannot start a TUI/web session"
+        );
+        return commands::run(
+            command,
+            commands::Options {
+                kubeconfig: cli.kubeconfig,
+                context: cli.context,
+                namespace: cli.namespace,
+                demo: cli.demo,
+                output: cli.output,
+                views: views_config,
+                costs,
+                prometheus,
+            },
+        );
+    }
     if cli.web {
         return tokio::runtime::Runtime::new()?.block_on(web::serve(web::Options {
             kubeconfig: cli.kubeconfig,
@@ -164,6 +247,9 @@ fn main() -> Result<()> {
             port: cli.port,
             refresh_seconds: cli.refresh_seconds,
             prometheus,
+            views: views_config,
+            views_path: views_file,
+            costs,
         }));
     }
     ensure!(
@@ -184,7 +270,14 @@ fn main() -> Result<()> {
     let worker =
         (!cli.demo).then(|| backend::Worker::start(cli.kubeconfig.clone(), prometheus.clone()));
     let mut app = app::App::new(worker, cli.demo, cli.namespace);
-    app.theme = cli.theme;
+    app.preferences_path = preferences_path;
+    app.preferences = prefs;
+    app.theme = theme;
+    app.show_command_log = app.preferences.show_command_log;
+    app.inspector_raw = app.preferences.inspector_raw;
+    app.inspector_percent = app.preferences.inspector_percent.unwrap_or(42);
+    app.views_path = views_file;
+    app.costs = costs;
     app.ssh_config = ssh_config;
     app.links_config = links_config;
     app.views_config = views_config;
@@ -196,6 +289,40 @@ fn main() -> Result<()> {
         app.start(cli.context);
     }
     let mut panes = Panes::new(app);
+    if panes.apps[0].preferences.split {
+        panes.key(
+            KeyEvent::from(KeyCode::F(12)),
+            terminal
+                .size()
+                .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))?,
+            |left| {
+                let worker = (!left.demo)
+                    .then(|| backend::Worker::start(left.kubeconfig.clone(), prometheus.clone()));
+                let mut right = app::App::new(worker, left.demo, left.target.namespace.clone());
+                right.theme = left.theme;
+                right.ssh_config = left.ssh_config.clone();
+                right.links_config = left.links_config.clone();
+                right.preferences = left.preferences.clone();
+                right.preferences_path = left.preferences_path.clone();
+                right.views_path = left.views_path.clone();
+                right.inspector_percent = left.inspector_percent;
+                right.inspector_raw = left.inspector_raw;
+                right.show_command_log = left.show_command_log;
+                right.repos = repos::Browser::new(left.repos.root.clone());
+                right.target = left.target.clone();
+                right.contexts = left.contexts.clone();
+                right.view = app::View::Resources;
+                right.kind = model::Kind::Pods;
+                right.views_config = left.views_config.clone();
+                right.costs = left.costs.clone();
+                right.kubeconfig = left.kubeconfig.clone();
+                if !right.target.context.is_empty() {
+                    right.refresh();
+                }
+                right
+            },
+        );
+    }
     loop {
         for app in &mut panes.apps {
             app.poll();
@@ -246,6 +373,13 @@ fn main() -> Result<()> {
                 right.ssh_config = left.ssh_config.clone();
                 right.links_config = left.links_config.clone();
                 right.views_config = left.views_config.clone();
+                right.views_path = left.views_path.clone();
+                right.preferences = left.preferences.clone();
+                right.preferences_path = left.preferences_path.clone();
+                right.inspector_percent = left.inspector_percent;
+                right.inspector_raw = left.inspector_raw;
+                right.show_command_log = left.show_command_log;
+                right.costs = left.costs.clone();
                 right.kubeconfig = left.kubeconfig.clone();
                 right.repos = repos::Browser::new(left.repos.root.clone());
                 right.contexts = left.contexts.clone();
@@ -383,8 +517,51 @@ mod editor_tests {
     }
 
     #[test]
+    fn cli_subcommands_inherit_scope_and_output_flags_without_conflict_panics() {
+        Cli::command().debug_assert();
+        for args in [
+            vec!["kc", "info"],
+            vec![
+                "kc",
+                "get",
+                "pods",
+                "-n",
+                "payments",
+                "--context",
+                "chosen",
+                "-o",
+                "json",
+            ],
+            vec!["kc", "events", "--demo", "--event-type", "Normal", "-A"],
+            vec![
+                "kc",
+                "rbac",
+                "--demo",
+                "--subject",
+                "alice",
+                "--groups",
+                "developers",
+            ],
+            vec!["kc", "logs", "gateway", "--demo"],
+            vec!["kc", "diagnostics", "--demo"],
+            vec!["kc", "benchmark", "--resources", "1000"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        assert!(Cli::try_parse_from(["kc", "get", "pods", "-n", "payments", "-A"]).is_err());
+    }
+
+    #[test]
     fn cli_accepts_modern_themes_and_rejects_unknown_names() {
+        assert_eq!(
+            Cli::try_parse_from(["kc", "--demo"]).unwrap().theme,
+            theme::Theme::Linear
+        );
         for (name, expected) in [
+            ("linear", theme::Theme::Linear),
+            ("linear-light", theme::Theme::LinearLight),
+            ("dark", theme::Theme::Dark),
+            ("light", theme::Theme::Light),
             ("tokyo-night", theme::Theme::TokyoNight),
             ("catppuccin-mocha", theme::Theme::CatppuccinMocha),
             ("catppuccin-latte", theme::Theme::CatppuccinLatte),

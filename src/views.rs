@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -11,34 +11,44 @@ use crate::{
     model::{Kind, Resource},
 };
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default, deserialize_with = "unique_views")]
     views: BTreeMap<String, View>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
     pub columns: Vec<Column>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Sort>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Sort {
+    pub column: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Column {
     Builtin(Builtin),
     Field(Field),
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
     name: String,
     path: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Builtin {
     Name,
@@ -138,6 +148,15 @@ impl Config {
                         "Column '{header}' is only available in metrics views"
                     );
                 }
+                if let Some(sort) = &view.sort {
+                    ensure!(
+                        view.columns
+                            .iter()
+                            .any(|column| column.header() == sort.column),
+                        "Sort column '{}' is not in view '{key}'",
+                        sort.column
+                    );
+                }
                 if let Column::Field(field) = column {
                     ensure!(
                         valid_pointer(&field.path),
@@ -173,6 +192,164 @@ impl Config {
             _ => "metrics/pods",
         })
     }
+
+    pub fn named(&self, name: &str) -> Option<&View> {
+        self.views.get(name)
+    }
+
+    pub fn sort_rows(&self, name: &str, rows: &mut [Resource], override_sort: Option<&Sort>) {
+        sort_resources(self.named(name), rows, override_sort);
+    }
+}
+
+pub fn sort_resources(view: Option<&View>, rows: &mut [Resource], override_sort: Option<&Sort>) {
+    let sort = override_sort.or_else(|| view.and_then(|view| view.sort.as_ref()));
+    if let Some(sort) = sort {
+        let column = view
+            .and_then(|view| {
+                view.columns
+                    .iter()
+                    .find(|column| column.header() == sort.column)
+            })
+            .cloned()
+            .or_else(|| default_column(&sort.column));
+        if let Some(column) = column {
+            rows.sort_by(|a, b| {
+                let order = if column.is(Builtin::Age) {
+                    natural_cmp(&column_value_created(b), &column_value_created(a))
+                } else {
+                    natural_cmp(&column.resource(a), &column.resource(b))
+                };
+                let order = if sort.descending {
+                    order.reverse()
+                } else {
+                    order
+                };
+                order.then_with(|| a.identity().cmp(&b.identity()))
+            });
+        }
+    }
+}
+
+pub fn default_usage_column(header: &str) -> Option<Column> {
+    [
+        Builtin::Name,
+        Builtin::Namespace,
+        Builtin::Identity,
+        Builtin::Cpu,
+        Builtin::Memory,
+        Builtin::Sample,
+        Builtin::Window,
+    ]
+    .into_iter()
+    .map(Column::Builtin)
+    .find(|column| column.header() == header)
+}
+
+pub fn sort_usage(
+    view: Option<&View>,
+    rows: &mut [Usage],
+    namespace_group: bool,
+    override_sort: Option<&Sort>,
+) {
+    let Some(sort) = override_sort.or_else(|| view.and_then(|v| v.sort.as_ref())) else {
+        return;
+    };
+    let Some(column) = view
+        .and_then(|v| v.columns.iter().find(|c| c.header() == sort.column))
+        .cloned()
+        .or_else(|| default_usage_column(&sort.column))
+    else {
+        return;
+    };
+    rows.sort_by(|a, b| {
+        let order = if column.is(Builtin::Cpu) {
+            a.cpu_cores.total_cmp(&b.cpu_cores)
+        } else if column.is(Builtin::Memory) {
+            a.memory_bytes.total_cmp(&b.memory_bytes)
+        } else {
+            natural_cmp(
+                &column.usage(a, namespace_group),
+                &column.usage(b, namespace_group),
+            )
+        };
+        (if sort.descending {
+            order.reverse()
+        } else {
+            order
+        })
+        .then_with(|| a.identity().cmp(&b.identity()))
+    });
+}
+fn column_value_created(row: &Resource) -> String {
+    scalar(row.raw.pointer("/metadata/creationTimestamp"))
+}
+
+pub fn default_column(header: &str) -> Option<Column> {
+    [
+        Builtin::Name,
+        Builtin::Namespace,
+        Builtin::Identity,
+        Builtin::Status,
+        Builtin::Summary,
+        Builtin::Type,
+        Builtin::ApiVersion,
+        Builtin::Age,
+        Builtin::Created,
+        Builtin::Ready,
+        Builtin::Restarts,
+        Builtin::Node,
+        Builtin::InternalIp,
+        Builtin::Version,
+    ]
+    .into_iter()
+    .map(Column::Builtin)
+    .find(|column| column.header() == header)
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+        && a.is_finite()
+        && b.is_finite()
+    {
+        return a.total_cmp(&b);
+    }
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (start_a, start_b) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits_a = &a[start_a..i];
+            let digits_b = &b[start_b..j];
+            let a = digits_a
+                .iter()
+                .position(|c| *c != b'0')
+                .map_or(&digits_a[digits_a.len()..], |n| &digits_a[n..]);
+            let b = digits_b
+                .iter()
+                .position(|c| *c != b'0')
+                .map_or(&digits_b[digits_b.len()..], |n| &digits_b[n..]);
+            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+            if !order.is_eq() {
+                return order;
+            }
+        } else {
+            let order = a[i].cmp(&b[j]);
+            if !order.is_eq() {
+                return order;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    a.len().saturating_sub(i).cmp(&b.len().saturating_sub(j))
 }
 
 fn unique_views<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<String, View>, D::Error>
@@ -203,7 +380,10 @@ where
 
 fn validate_key(key: &str) -> Result<()> {
     if Kind::ALL.iter().any(|kind| key == kind.resource())
-        || matches!(key, "metrics/nodes" | "metrics/namespaces" | "metrics/pods")
+        || matches!(
+            key,
+            "events" | "rbac" | "metrics/nodes" | "metrics/namespaces" | "metrics/pods"
+        )
     {
         return Ok(());
     }
@@ -435,6 +615,49 @@ mod tests {
             kind: "NodePool".into(),
             namespaced: false,
         }
+    }
+
+    #[test]
+    fn metric_sort_uses_unrounded_numeric_values_in_both_directions() {
+        let row = |name: &str, cpu, memory| Usage {
+            name: name.into(),
+            namespace: None,
+            cpu_cores: cpu,
+            memory_bytes: memory,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            window: "30s".into(),
+        };
+        let mut rows = vec![row("a", 0.00049, 1.15), row("z", 0.00041, 1.25)];
+        sort_usage(
+            None,
+            &mut rows,
+            false,
+            Some(&Sort {
+                column: "CPU cores".into(),
+                descending: false,
+            }),
+        );
+        assert_eq!(rows[0].name, "z");
+        sort_usage(
+            None,
+            &mut rows,
+            false,
+            Some(&Sort {
+                column: "RAM MiB".into(),
+                descending: true,
+            }),
+        );
+        assert_eq!(rows[0].name, "z");
+        sort_usage(
+            None,
+            &mut rows,
+            false,
+            Some(&Sort {
+                column: "RAM MiB".into(),
+                descending: false,
+            }),
+        );
+        assert_eq!(rows[0].name, "a");
     }
 
     #[test]

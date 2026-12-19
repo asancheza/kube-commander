@@ -13,65 +13,48 @@
 </head>
 <body class="landing">
   <a class="skip" href="#main">Skip to content</a>
+  <div class="announcement"><span><strong>Keyboard-first Kubernetes.</strong> Meet Kube Commander.</span><a href="guide.html">Read the start guide &rarr;</a></div>
+  <div class="home-shell">
   <header>
     <nav class="wrap" aria-label="Main navigation">
       <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">&gt;_</span>Kube Commander</a>
       <div class="nav-links">
-        <a href="#install">Install</a>
-        <a href="#features">Features</a>
+        <a href="#features">Product</a>
         <a href="#preview">Demos</a>
-        <a href="#documentation">Documentation</a>
-        <a href="https://github.com/asancheza/kube-commander">GitHub &nearr;</a>
+        <a href="#documentation">Resources</a>
         <button id="theme-toggle" type="button" aria-label="Switch color theme" hidden>
           <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/></svg>
           <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10Z"/></svg>
         </button>
       </div>
+      <a class="button primary small" href="#install">Get started</a>
     </nav>
   </header>
   <main id="main" class="wrap">
     <section class="hero" aria-labelledby="hero-title">
-      <div>
-        <div class="eyebrow">Rust built. Keyboard first.</div>
-        <h1 id="hero-title">Your clusters.<br><span>At your fingertips.</span></h1>
-        <p class="lead">Explore Kubernetes, trace routes, inspect workloads, and understand cluster health from a terminal commander or a local web interface.</p>
-        <div class="actions">
+        <h1 id="hero-title">Your clusters.<br>At your fingertips.</h1>
+        <div class="hero-actions">
+        <div class="buttons">
           <a class="button primary" href="#install">Install Kube Commander</a>
           <a class="button" href="guide.html">Read the docs &rarr;</a>
         </div>
-        <p class="notice">Local tools. Explicit contexts. No cluster components to install.</p>
-      </div>
-      <figure class="terminal">
-        <div class="terminal-bar" aria-hidden="true"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span>kube-commander --demo</span></div>
-        <picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-navigation.png" data-light-srcset="media/tui-navigation-light.png"><img src="media/tui-navigation.gif" data-light-src="media/tui-navigation-light.gif" width="984" height="730" alt="Terminal demo showing the cluster overview, node inspection, JSON, and prepared commands"></picture>
-        <figcaption>Recorded offline demo. Synthetic data, no cluster contacted.</figcaption>
+        <a class="release-link" href="guide.html#workspace"><span>New</span> Linear theme &amp; split panes <span aria-hidden="true">&rarr;</span></a>
+        </div>
+      <figure class="terminal product-shot">
+        <picture><source media="(prefers-reduced-motion: reduce)" srcset="media/web-demo.png" data-light-srcset="media/web-demo-light.png"><img src="media/web-demo.gif" data-light-src="media/web-demo-light.gif" width="1200" height="833" alt="Recorded local web demo showing cluster health, resources, inspection, Argo and metrics"></picture>
+        <figcaption>Recorded local demo &middot; synthetic data &middot; no cluster contacted</figcaption>
       </figure>
     </section>
-    <section id="install" aria-labelledby="install-title">
-      <div class="install">
-        <div class="eyebrow">One command to get started</div>
-        <h2 id="install-title">Install. Open. Explore.</h2>
-        <p class="muted">No Rust toolchain or sudo required. The installer downloads a released binary to <code>~/.local/bin</code>.</p>
-        <div class="command-row">
-          <pre><code id="install-command">curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh | sh</code></pre>
-          <button class="install-copy" type="button" data-copy="install-command" hidden>Copy command</button>
-        </div>
-        <p class="notice"><strong>Available now: macOS Apple Silicon.</strong> Other macOS/Linux architectures need matching release binaries. <code>kubectl</code> is required for live clusters.</p>
-        <details>
-          <summary>First run and installation details</summary>
-          <p>Add <code>~/.local/bin</code> to your PATH if needed, then run <code>kube-commander --demo</code> for an offline tour or <code>kube-commander</code> to select a context. The installer does not change your shell configuration or contact Kubernetes.</p>
-          <p>Downloads use HTTPS; installer-verified checksums are not currently available. You can inspect <a href="https://github.com/asancheza/kube-commander/blob/main/install.sh">the installer</a>, choose a version or custom directory in the <a href="guide.html#install">installation guide</a>, or download an asset from <a href="https://github.com/asancheza/kube-commander/releases/latest">the latest release</a>.</p>
-        </details>
+    <section id="features" class="product-section" aria-labelledby="features-title">
+      <div class="section-intro">
+        <div><div class="eyebrow">Less context switching</div><h2 id="features-title">A clearer view<br>of your cluster.</h2></div>
+        <div><p>Explore Kubernetes, trace routes, inspect workloads, and understand cluster health from a terminal commander or a local web interface.</p><p class="small">Local tools. Explicit contexts. No cluster components to install.</p></div>
       </div>
-    </section>
-    <section id="features" aria-labelledby="features-title">
-      <div class="eyebrow">Less context switching</div>
-      <h2 id="features-title">A clearer view of your cluster.</h2>
       <div class="grid">
-        <article class="card"><span class="number">01 / Understand</span><h3>Cluster health at a glance</h3><p>API server version, workload health, CPU and memory usage, Warning events, and evidence-based component detection.</p></article>
-        <article class="card"><span class="number">02 / Investigate</span><h3>Follow the relationships</h3><p>Inspect loaded resources and trace supported routes through Services, EndpointSlices, and Pod references.</p></article>
-        <article class="card"><span class="number">03 / Observe</span><h3>Metrics with context</h3><p>Live Metrics Server data, optional Prometheus history, and links to your configured Grafana dashboards.</p></article>
-        <article class="card"><span class="number">04 / Personalize</span><h3>Nine TUI themes</h3><p>Dark, Light, Dracula, Gruvbox, Tokyo Night, Catppuccin Mocha and Latte, Rose Pine, and Nord. Preview with Shift+T; keep or cancel your choice.</p><p><a href="guide.html#workspace">Explore themes &rarr;</a></p></article>
+        <article class="card"><div class="feature-art" aria-hidden="true"><svg viewBox="0 0 260 160"><rect x="62" y="12" width="136" height="34" rx="6"/><path d="M130 46v30H44v28m86-28v28m0-28h86v28"/><rect x="14" y="104" width="60" height="32" rx="5"/><rect x="100" y="104" width="60" height="32" rx="5"/><rect x="186" y="104" width="60" height="32" rx="5"/><text x="130" y="34">Cluster</text><text x="44" y="124">Nodes</text><text x="130" y="124">Pods</text><text x="216" y="124">Health</text></svg></div><span class="number">01 / Understand</span><h3>Cluster health at a glance</h3><p>API server version, workload health, CPU and memory usage, Warning events, and evidence-based component detection.</p></article>
+        <article class="card"><div class="feature-art" aria-hidden="true"><svg viewBox="0 0 260 160"><path d="M48 36v88m0-88h42m-42 44h42m-42 44h42"/><circle cx="48" cy="36" r="5"/><circle cx="48" cy="80" r="5"/><circle cx="48" cy="124" r="5"/><text x="158" y="40">Route</text><text x="158" y="84">Service</text><text x="158" y="128">Endpoints &amp; Pods</text></svg></div><span class="number">02 / Investigate</span><h3>Follow the relationships</h3><p>Inspect loaded resources and trace supported routes through Services, EndpointSlices, and Pod references.</p></article>
+        <article class="card"><div class="feature-art" aria-hidden="true"><svg viewBox="0 0 260 160"><path d="M26 20v112h210M26 48h210M26 76h210M26 104h210"/><path class="chart-line" d="M34 108 62 82 90 90 118 48 146 64 174 38 202 58 230 30"/><text x="130" y="152">Metrics with context</text></svg></div><span class="number">03 / Observe</span><h3>Metrics with context</h3><p>Live Metrics Server data, optional Prometheus history, and links to your configured Grafana dashboards.</p></article>
+        <article class="card"><span class="number">04 / Personalize</span><h3>Linear by default. Eleven themes.</h3><p>Linear and Linear Light match the web palettes. Dark, Light, Dracula, Gruvbox, Tokyo Night, Catppuccin Mocha and Latte, Rose Pine, and Nord remain available. Preview with Shift+T; keep or cancel your choice.</p><p><a href="guide.html#workspace">Explore themes &rarr;</a></p></article>
         <article class="card"><span class="number">05 / Compare</span><h3>Independent split panes</h3><p>Compare contexts, namespaces, and resources side by side. F12 splits the TUI; F11 switches the active pane without losing the other workspace.</p><p><a href="guide.html#workspace">Learn split navigation &rarr;</a></p></article>
         <article class="card"><span class="number">06 / Customize</span><h3>Your columns, your order</h3><p>Configure TUI tables with views.yaml, including custom JSON Pointer fields for served custom resources. Keep the defaults for other views.</p><p><a href="guide.html#workspace">Configure table views &rarr;</a></p></article>
         <article class="card"><span class="number">07 / Develop</span><h3>Git beside your cluster</h3><p>Browse local repositories, preview files, inspect diffs, and open your editor. Stage, commit, push, or create a PR through explicit TUI action forms.</p><p><a href="guide.html#repositories">Open the repository guide &rarr;</a></p></article>
@@ -79,31 +62,46 @@
         <article class="card"><span class="number">09 / Inspect</span><h3>Know which commands ran</h3><p>Ctrl+L opens the latest 100 app command attempts with duration and execution status. An in-memory troubleshooting aid, not a persistent audit log.</p><p><a href="guide.html#workspace">Understand the command log &rarr;</a></p></article>
         <article class="card"><span class="number">10 / Connect</span><h3>Keep your terminals close</h3><p>Manage local shells, node SSH, container exec, localhost port-forwards, and utility-pod sessions in TUI tabs. Commands use your existing permissions.</p><p><a href="guide.html#terminals">Review terminal workflows &rarr;</a></p></article>
         <article class="card"><span class="number">11 / Act</span><h3>Explicit, guarded actions</h3><p>Review targets and confirm supported changes: node operations, deployment restarts, quota updates, and additional TUI workload actions.</p><p><a href="guide.html#actions">Review supported operations &rarr;</a></p></article>
-        <article class="card"><span class="number">12 / Choose</span><h3>Terminal or local web</h3><p>A keyboard-first Rust TUI and a localhost web interface share the Kubernetes backend. Advanced workspace tools are TUI-only, not hidden web controls.</p><p><a href="guide.html#interface-comparison">Compare the interfaces &rarr;</a></p></article>
+        <article class="card"><span class="number">12 / Choose</span><h3>Terminal, browser, or CLI</h3><p>A keyboard-first Rust TUI, localhost web interface and read-only CLI share the backend. Browse Events/RBAC and review diagnostics; advanced terminal/Git tools remain TUI-only.</p><p><a href="guide.html#interface-comparison">Compare the interfaces &rarr;</a></p></article>
       </div>
     </section>
-    <section id="workspace-preview" aria-labelledby="workspace-preview-title">
-      <div class="eyebrow">More than a resource browser</div>
-      <h2 id="workspace-preview-title">Your workspace, without leaving the terminal.</h2>
-      <p class="muted">Preview themes, navigate independent panes, and keep local source beside cluster operations. These are TUI features; the website theme selector changes the recordings, not your installed application.</p>
+    <section id="install" class="product-section" aria-labelledby="install-title">
+      <div class="install">
+        <div>
+          <div class="eyebrow">One command to get started</div>
+          <h2 id="install-title">Install. Open.<br>Explore.</h2>
+          <p class="muted">No Rust toolchain or sudo required. The installer downloads a released binary to <code>~/.local/bin</code>.</p>
+        </div>
+        <div>
+          <div class="command-row">
+            <pre><code id="install-command">curl -fsSL https://raw.githubusercontent.com/asancheza/kube-commander/main/install.sh | sh</code></pre>
+            <button class="install-copy" type="button" data-copy="install-command" hidden>Copy command</button>
+          </div>
+          <p class="notice"><strong>Available now: macOS Apple Silicon.</strong> Other macOS/Linux architectures need matching release binaries. <code>kubectl</code> is required for live clusters.</p>
+          <details>
+            <summary>First run and installation details</summary>
+            <p>Add <code>~/.local/bin</code> to your PATH if needed, then run <code>kube-commander --demo</code> for an offline tour or <code>kube-commander</code> to select a context. The installer does not change your shell configuration or contact Kubernetes.</p>
+            <p>Downloads use HTTPS; installer-verified checksums are not currently available. You can inspect <a href="https://github.com/asancheza/kube-commander/blob/main/install.sh">the installer</a>, choose a version or custom directory in the <a href="guide.html#install">installation guide</a>, or download an asset from <a href="https://github.com/asancheza/kube-commander/releases/latest">the latest release</a>.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section id="workspace-preview" class="product-section" aria-labelledby="workspace-preview-title">
+      <div class="section-intro"><div><div class="eyebrow">More than a resource browser</div><h2 id="workspace-preview-title">Your workspace.<br>Still in the terminal.</h2></div><p>Preview themes, navigate independent panes, and keep local source beside cluster operations. These are TUI features; the website theme selector changes the recordings, not your installed application.</p></div>
       <div class="previews">
         <figure class="terminal"><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-workspace.png" data-light-srcset="media/tui-workspace-light.png"><img src="media/tui-workspace.gif" data-light-src="media/tui-workspace-light.gif" width="1284" height="822" loading="lazy" alt="Offline TUI recording showing the theme selector and independent split panes"></picture><figcaption>Themes and independent panes, using synthetic offline cluster data.</figcaption></figure>
         <figure class="terminal"><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-repositories.png" data-light-srcset="media/tui-repositories-light.png"><img src="media/tui-repositories.gif" data-light-src="media/tui-repositories-light.gif" width="1284" height="822" loading="lazy" alt="TUI recording browsing a temporary local Git repository, previewing a file, and inspecting a staged diff"></picture><figcaption>A disposable local Git fixture, not --demo mode. No commit, push, PR creation, or cluster connection.</figcaption></figure>
       </div>
     </section>
-    <section id="preview" aria-labelledby="preview-title">
-      <div class="eyebrow">See it in action</div>
-      <h2 id="preview-title">Two interfaces. One workflow.</h2>
-      <p class="muted">These recordings use synthetic offline data, not a production cluster.</p>
+    <section id="preview" class="product-section" aria-labelledby="preview-title">
+      <div class="section-intro"><div><div class="eyebrow">See it in action</div><h2 id="preview-title">Two interfaces.<br>One workflow.</h2></div><p>These recordings use synthetic offline data, not a production cluster. Inspect resources in the local web interface or explore your workspace from the keyboard-first TUI.</p></div>
       <div class="previews">
         <figure class="terminal"><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/web-demo.png" data-light-srcset="media/web-demo-light.png"><img src="media/web-demo.gif" data-light-src="media/web-demo-light.gif" width="1200" height="833" loading="lazy" alt="Local web interface showing resource inspection, Argo filtering, and metrics"></picture><figcaption>Local web: overview, resources, Argo, and metrics.</figcaption></figure>
         <figure class="terminal"><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-metrics.png" data-light-srcset="media/tui-metrics-light.png"><img src="media/tui-metrics.gif" data-light-src="media/tui-metrics-light.gif" width="984" height="730" loading="lazy" alt="Terminal metrics demo showing grouping, sorting, and historical charts"></picture><figcaption>Terminal: metrics grouping, sorting, and history windows.</figcaption></figure>
       </div>
     </section>
-    <section id="documentation" class="documentation" aria-labelledby="documentation-title">
-      <div class="eyebrow">The complete field guide</div>
-      <h2 id="documentation-title">Explore every feature. Learn every key.</h2>
-      <p class="muted">The full documentation is part of this site: 18 searchable sections, configuration examples, a keyboard reference, and 10 recorded walkthroughs. TUI and web recordings follow the site's light/dark theme. Start with a topic or open the complete guide.</p>
+    <section id="documentation" class="documentation product-section" aria-labelledby="documentation-title">
+      <div class="section-intro"><div><div class="eyebrow">The complete field guide</div><h2 id="documentation-title">Explore every feature.<br>Learn every key.</h2></div><p>The full documentation is part of this site: 18 searchable sections, configuration examples, a keyboard reference, and 10 recorded walkthroughs. TUI and web recordings follow the site's light/dark theme. Start with a topic or open the complete guide.</p></div>
       <div class="grid">
         <a class="card guide-card" href="guide.html#connect"><span class="number">01 / Get connected</span><h3>Contexts &amp; kubeconfig</h3><p>Choose your cluster, understand configuration precedence, and troubleshoot startup.</p><span class="small">Read the setup guide &rarr;</span></a>
         <a class="card guide-card" href="guide.html#network"><span class="number">02 / Investigate</span><h3>Resources &amp; routing</h3><p>Inspect objects, follow relationships, discover custom resources, and trace network configuration.</p><span class="small">Explore the cluster guides &rarr;</span></a>
@@ -114,13 +112,17 @@
       </div>
       <div class="actions"><a class="button primary" href="guide.html">Open full documentation &rarr;</a><a class="button" href="guide.html#shortcuts">Keyboard cheat sheet</a></div>
     </section>
+    <section class="closing"><h2>Start locally.<br>Know your cluster.</h2><p>Try the offline demo before choosing a Kubernetes context.</p><div class="buttons"><a class="button primary" href="#install">Get started</a><a class="button" href="guide.html#connect">Connect your cluster</a></div></section>
   </main>
   <footer>
-    <div class="wrap footer-row">
-      <span>Kube Commander &middot; Open source under the MIT license.</span>
-      <span><a href="guide.html">Documentation</a> &nbsp; / &nbsp; <a href="https://github.com/asancheza/kube-commander">Source</a> &nbsp; / &nbsp; <a href="https://github.com/asancheza/kube-commander/releases">Releases</a> &nbsp; / &nbsp; <a href="https://github.com/asancheza/kube-commander/issues">Issues</a></span>
+    <div class="site-footer">
+      <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">&gt;_</span>Kube Commander</a>
+      <div><strong>Product</strong><a href="#features">Features</a><a href="#preview">Demos</a><a href="guide.html#workspace">Themes &amp; workspace</a></div>
+      <div><strong>Resources</strong><a href="guide.html">Documentation</a><a href="https://github.com/asancheza/kube-commander">Source</a><a href="https://github.com/asancheza/kube-commander/releases">Releases</a><a href="https://github.com/asancheza/kube-commander/issues">Issues</a></div>
+      <p>Local-first Kubernetes tools.<br>Your kubeconfig, your permissions.<br>Open source under the MIT license.</p>
     </div>
   </footer>
+  </div>
   <div id="status" class="status" role="status" aria-live="polite"></div>
 </body>
 </html>

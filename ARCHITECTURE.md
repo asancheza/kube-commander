@@ -1,6 +1,6 @@
 # Kube Commander architecture
 
-Kube Commander is a Rust application with two interfaces: a Ratatui TUI and a local Axum web interface. Both share Kubernetes models, queries, and operations. It is not a controller and does not install components in clusters.
+Kube Commander is a Rust application with a Ratatui TUI, a local Axum web interface, and read-only CLI commands. Both share Kubernetes models, queries, and operations. It is not a controller and does not install components in clusters.
 
 For an English code walkthrough, including example request flows and extension points, see [CODE_GUIDE.md](CODE_GUIDE.md).
 
@@ -15,6 +15,12 @@ For an English code walkthrough, including example request flows and extension p
 | `src/ui.rs` | Ratatui rendering: cards, tables, inspector, charts, and modals |
 | `src/theme.rs` | Per-view palettes, preview selection, and UI-only color translation preserving PTY colors |
 | `src/views.rs` | Validated local YAML column layouts and loaded-resource/metric cell extraction |
+| `src/preferences.rs` | Bounded, validated and atomically saved local UI preferences |
+| `src/events.rs`, `src/rbac.rs` | Dedicated event normalization/filtering and binding/role/grant tracing |
+| `src/commands.rs`, `src/info.rs` | Noninteractive read-only queries and metadata-only application information |
+| `src/diagnostics.rs` | Selected/redacted previews and private, no-overwrite local JSON export |
+| `src/benchmark.rs` | Actual TUI rendering, RSS, production pagination and cancellation with synthetic fixtures |
+| `src/cost.rs`, `src/utility.rs` | Sourced configured compute estimates and bounded utility-image presets |
 | `src/command_log.rs` | Bounded in-memory invocation lifecycle records and redacted command previews |
 | `src/sessions.rs` | Exec/forward/utility-pod forms and validated kubectl argument plans |
 | `src/inspector.rs` | Readable resource descriptions derived from the loaded JSON |
@@ -58,11 +64,15 @@ The Network type selector is a local filter over the loaded inventory, composed 
 
 The optional Ctrl+L command panel occupies up to six body rows before the terminal dock is calculated. Both drawing and PTY resizing use this shared layout. Its per-worker/App watch-backed ring retains at most 100 records regardless of panel visibility, so there is no queued logging backlog. Runner spans publish start and completion outcomes with duration; interrupted processes use typed cancellation/timeout classification. Managed PTYs keep their own spans through exit or closure. Output, environment, and shell keystrokes are excluded; known sensitive arguments and payloads are redacted. This covers application-launched backend commands and terminal sessions, not all subprocesses, credential-plugin internals, or HTTP traffic.
 
-Shift+T previews nine per-view themes and supports confirmation or rollback without backend requests. `--theme` controls the initial palette; it does not persist interactive changes. Base widget swatches are translated after rendering, excluding the embedded terminal screen so indexed and truecolor output remain unchanged. Modal areas are themed after their own rendering to avoid remapping already-themed background cells.
+Shift+T previews eleven per-view themes and supports confirmation or rollback without backend requests. Linear is the default and shares the website/local web dark palette; Linear Light shares their light palette. The original nine themes remain selectable. `--theme` overrides a saved palette; confirmed interactive changes persist locally. Base widget swatches are translated after rendering, excluding the embedded terminal screen so indexed and truecolor output remain unchanged. Modal areas are themed after their own rendering to avoid remapping already-themed background cells.
 
-`views.yaml` optionally configures resource and Metrics Server table columns, loaded before entering the terminal and copied into a new split App. Exact group/version/plural keys override short resource keys; `explorer` provides a generic fallback. Configured cells reuse loaded JSON or existing metric aggregates, with no worker requests. JSON Pointers can select scalar resource fields but cannot execute expressions. Unknown options, duplicate entries/headers, invalid pointers, and oversized configurations fail startup. Unconfigured tables preserve their existing rendering; Overview cards, repository browsing, and the web interface are unchanged.
+`views.yaml` optionally configures resource and Metrics Server table columns, loaded before entering the terminal and copied into a new split App. Exact group/version/plural keys override short resource keys; `explorer` provides a generic fallback. Configured cells reuse loaded JSON or existing metric aggregates, with no worker requests. JSON Pointers can select scalar resource fields but cannot execute expressions. Unknown options, duplicate entries/headers, invalid pointers, and oversized configurations fail startup. Ctrl+R validates a new configuration before replacing the active TUI copy and preserves selection by UID. Web View settings uses the same parser, keeps the last valid server configuration, and stores columns/sorts/panel settings in browser storage. Configured sort order uses numeric-aware comparisons; metric CPU/RAM comparisons use unrounded values. Overview health cards navigate to their resource lists; node tables additionally expose configured cost estimates or N/A.
 
-The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo and web paths cannot create utility sessions.
+The utility-pod form adds a create-only session plan rather than routing through resource-identity verification. Namespace, name, image, explicit context, and RUN confirmation are validated before PTY launch. The generated Pod disables service-account token mounting and sets resources plus a one-hour active deadline. It does not bypass admission or RBAC; normal kubectl `--rm` cleanup is requested, but interrupted sessions may leave Pod objects. Demo paths cannot create utility sessions. Web exposes separately confirmed utility-pod creation with server dry-run, not terminal attachment; it requires exact namespace/name confirmation and retains the loopback/Origin/token safeguards.
+
+Dedicated Events reads reuse bounded pagination without the Overview's Warning-only selector, then normalize core/v1 or events.k8s.io/v1 observations. Filters do not issue extra requests. RBAC reads four source lists with explicit partial-source warnings, derives grant traces from bindings/role rules and aggregation selectors, and does not impersonate subjects or claim full authorizer/admission decisions.
+
+CLI queries dispatch directly to the shared backend; live queries require an explicit context. Metadata and synthetic benchmarks are dispatched before cluster backend setup. Diagnostic callers select whitelisted sources, show the redacted preview and require explicit local export confirmation; private filesystem exports refuse overwrite. Arbitrary prose remains a documented redaction limitation. Benchmarks exercise the production runner/pagination/cancellation with owned local fixtures and measure real TestBackend rendering at 150x45; results do not predict actual API/network/authentication costs.
 
 ## Cluster connection and identity
 

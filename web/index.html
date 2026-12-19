@@ -11,15 +11,15 @@
 </head>
 <body>
   <aside class="sidebar">
-    <a class="brand" href="/"><span class="brand-icon">⎈</span><span>KUBE<span class="brand-light">COMMANDER</span></span></a>
-    <div class="workspace-label">YOUR WORKSPACE <span class="live-dot"></span></div>
-    <label class="field-label" for="context">CONTEXT <kbd>C</kbd></label>
+    <a class="brand" href="/"><span class="brand-icon" aria-hidden="true">⎈</span><span>Kube <span class="brand-light">Commander</span></span></a>
+    <div class="workspace-label">Workspace <span class="live-dot"></span></div>
+    <label class="field-label" for="context">Context <kbd>C</kbd></label>
     <select id="context" aria-label="Kubernetes context"><option>Connecting…</option></select>
-    <label class="field-label" for="namespace">NAMESPACE <kbd>N</kbd></label>
+    <label class="field-label" for="namespace">Namespace <kbd>N</kbd></label>
     <div class="namespace-control"><input id="namespace" placeholder="* All namespaces" list="namespace-options" aria-label="Namespace; blank for all"><button id="apply-namespace" title="Apply namespace" aria-label="Apply namespace">↵</button></div>
     <datalist id="namespace-options"></datalist>
     <button id="load-namespaces" class="text-button">Load namespace suggestions</button>
-    <div class="workspace-label resources-label">RESOURCES</div>
+    <div class="workspace-label resources-label">Resources</div>
     <nav aria-label="Resource types">
       <button class="nav-item active" data-kind="overview"><span>◉ &nbsp; Overview</span><kbd>1</kbd></button>
       <button class="nav-item" data-kind="nodes"><span>◈ &nbsp; Nodes</span><kbd>2</kbd></button>
@@ -29,12 +29,14 @@
       <button class="nav-item" data-kind="metrics"><span>⌁ &nbsp; Metrics</span><kbd>6</kbd></button>
       <button class="nav-item" data-kind="resourcequotas"><span>▤ &nbsp; Resource quotas</span><kbd>7</kbd></button>
       <button class="nav-item" data-kind="argo"><span>⧉ &nbsp; Argo</span><kbd>8</kbd></button>
+      <button class="nav-item" data-kind="events"><span>◷ &nbsp; Events</span><kbd>E</kbd></button>
+      <button class="nav-item" data-kind="rbac"><span>◇ &nbsp; RBAC explorer</span><kbd>B</kbd></button>
     </nav>
     <div class="sidebar-bottom">
       <div class="local-note"><span class="live-dot"></span> Local connection only</div>
       <p>Your kubeconfig. Your credentials.<br>Optional Prometheus / Grafana.</p>
       <button id="help" class="help-button">⌨ &nbsp; Keyboard shortcuts <kbd>?</kbd></button>
-      <div class="version">KUBE COMMANDER / 0.1</div>
+      <div class="version">Kube Commander / 0.1</div>
     </div>
   </aside>
   <main>
@@ -49,7 +51,7 @@
       </div>
     </header>
     <section class="page">
-      <div class="page-heading"><div><div class="eyebrow">CLUSTER EXPLORER</div><h1 id="page-title">Nodes<span class="title-dot">.</span></h1><p id="subtitle">Infrastructure at your fingertips.</p></div><button id="refresh" class="button secondary">↻ &nbsp; Refresh <kbd>R</kbd></button></div>
+      <div class="page-heading"><div><div class="eyebrow">Cluster explorer</div><h1 id="page-title">Nodes<span class="title-dot">.</span></h1><p id="subtitle">Infrastructure at your fingertips.</p></div><div class="page-buttons"><button id="utility-open" class="button secondary" hidden>Utility pod</button><button id="diagnostics-open" class="button secondary">Diagnostics</button><button id="settings-open" class="button secondary">View settings</button><button id="refresh" class="button secondary">↻ &nbsp; Refresh <kbd>R</kbd></button></div></div>
       <div class="stats" id="resource-stats">
         <div class="stat"><span class="stat-label">RESOURCES IN VIEW</span><div><strong id="stat-total">—</strong><span class="stat-icon">◈</span></div><small id="stat-scope">Current context</small></div>
         <div class="stat"><span class="stat-label">HEALTHY</span><div><strong id="stat-healthy" class="green">—</strong><span class="stat-icon green">↗</span></div><small>Based on latest resource status</small></div>
@@ -57,6 +59,22 @@
       </div>
       <div id="notice" class="notice" role="status" hidden></div>
       <section id="argo-sources" class="notice" aria-label="Argo API discovery" hidden></section>
+      <form id="events-controls" class="feature-controls" hidden>
+        <label>Type <select id="events-type"><option value="">All</option><option>Normal</option><option>Warning</option></select></label>
+        <label>Resource <input id="events-resource" placeholder="Pod/name" maxlength="256"></label>
+        <label>Reason <input id="events-reason" placeholder="BackOff" maxlength="256"></label>
+        <label>Since seconds <input id="events-since" type="number" min="0" max="31536000" step="1" placeholder="All returned events"></label>
+        <button class="button secondary">Apply filters</button>
+        <p>Namespace uses the sidebar. Reason/resource match substrings. Unknown timestamps are excluded from time windows. Kubernetes events expire; this is not an audit log.</p>
+      </form>
+      <form id="rbac-controls" class="feature-controls" hidden>
+        <label>Kind <select id="rbac-kind"><option>User</option><option>Group</option><option>ServiceAccount</option></select></label>
+        <label>Name <input id="rbac-name" required maxlength="256" placeholder="Subject name"></label>
+        <label>SA namespace <input id="rbac-namespace" maxlength="63" placeholder="Required for service accounts"></label>
+        <label>Groups <input id="rbac-groups" maxlength="1024" placeholder="developers,oncall"></label>
+        <button class="button secondary">Trace access</button>
+        <p>Read-only binding → role → grant tracing with your credentials, not impersonation. User groups must be supplied. RBAC grants are not a full authorization decision: ABAC, webhooks and admission may differ.</p>
+      </form>
       <section id="telemetry" aria-label="Cluster overview and metrics" hidden>
         <div id="overview-view"></div>
         <div id="metrics-view" hidden>
@@ -82,7 +100,7 @@
           <div class="panel-footer"><span id="shown-count">0 resources</span><span>↑ ↓ navigate <span class="footer-divider">/</span> Enter inspect</span></div>
         </section>
         <section class="inspector" aria-label="Resource inspector">
-          <div class="inspector-heading"><span>INSPECTOR</span><span class="inspector-icon">⌘</span></div>
+          <div class="inspector-heading"><span>Inspector</span><span class="inspector-icon" aria-hidden="true">⌘</span></div>
           <div id="inspector-empty" class="inspector-empty"><span>◎</span><h3>A closer look</h3><p>Select a resource to view its<br>configuration and quick actions.</p></div>
           <div id="inspector-content" hidden>
             <div class="resource-type" id="detail-kind"></div>
@@ -100,6 +118,44 @@
       <footer class="statusbar"><span><span id="status-dot" class="live-dot"></span><span id="status">Starting…</span></span><span>kubectl backend <span class="footer-divider">/</span> <span id="updated">Not refreshed yet</span></span></footer>
     </section>
   </main>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <h2 id="settings-title">View configuration</h2>
+    <p>YAML/JSON: views → resource name → columns and optional sort. Custom columns use name/path. Invalid changes retain the previous configuration.</p>
+    <label for="settings-source">View configuration</label><textarea id="settings-source" rows="12" spellcheck="false" maxlength="65536"></textarea>
+    <label><input id="settings-inspector" type="checkbox"> Show inspector panel</label>
+    <label>Inspector width % <input id="settings-width" type="number" min="20" max="80" value="42"></label>
+    <p id="settings-error" class="metric-error" role="alert"></p>
+    <div class="dialog-buttons"><button id="settings-reload" class="button secondary">Reload file</button><button id="settings-cancel" class="button secondary">Cancel</button><button id="settings-apply" class="button secondary">Apply and remember</button></div>
+  </dialog>
+  <dialog id="diagnostics-dialog" aria-labelledby="diagnostics-title">
+    <h2 id="diagnostics-title">Diagnostic bundle</h2>
+    <p>Selected diagnostics only. Redacted JSON stays local; no upload or automatic sharing. Review carefully: arbitrary messages can still contain sensitive information.</p>
+    <div id="diagnostics-selection" class="feature-controls">
+      <label><input type="checkbox" value="info" checked> Info</label>
+      <label><input type="checkbox" value="overview" checked> Overview</label>
+      <label><input type="checkbox" value="resources" checked> Resources</label>
+      <label><input type="checkbox" value="events"> Events</label>
+      <label><input type="checkbox" value="rbac"> RBAC</label>
+      <label><input type="checkbox" value="metrics"> Metrics</label>
+      <label><input type="checkbox" value="config"> Configuration metadata</label>
+    </div>
+    <pre id="diagnostics-preview" tabindex="0">Choose diagnostics, then generate a redacted preview.</pre>
+    <p id="diagnostics-error" class="metric-error" role="alert"></p>
+    <label><input id="diagnostics-reviewed" type="checkbox" disabled> I reviewed this preview before exporting</label>
+    <div class="dialog-buttons"><button id="diagnostics-cancel" class="button secondary">Cancel</button><button id="diagnostics-build" class="button secondary">Generate preview</button><button id="diagnostics-download" class="button secondary" disabled>Download JSON</button></div>
+  </dialog>
+  <dialog id="utility-dialog" aria-labelledby="utility-title">
+    <h2 id="utility-title">Create utility pod</h2>
+    <p>The web creates a bounded pod, not an interactive terminal. Use kubectl exec for a shell; the TUI can create and attach directly. Use a cluster-approved image. Runtime ends after one hour; delete the pod explicitly afterward.</p>
+    <label>Profile <select id="utility-preset"><option value="busybox">BusyBox</option><option value="netshoot">Netshoot</option></select></label>
+    <p id="utility-description"></p>
+    <label>Namespace <input id="utility-namespace" required maxlength="63"></label>
+    <label>New pod name <input id="utility-name" value="kube-commander-tools" required maxlength="63"></label>
+    <p id="utility-target"></p>
+    <label>Type namespace/name to confirm <input id="utility-confirm" autocomplete="off"></label>
+    <p id="utility-error" class="metric-error" role="alert"></p>
+    <div class="dialog-buttons"><button id="utility-cancel" class="button secondary">Cancel</button><button id="utility-create" class="button danger" disabled>Create pod</button></div>
+  </dialog>
   <dialog id="context-dialog" aria-labelledby="context-dialog-title">
     <div class="dialog-eyebrow">CHOOSE YOUR CLUSTER</div>
     <h2 id="context-dialog-title">Select a context</h2>

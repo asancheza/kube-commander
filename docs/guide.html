@@ -206,7 +206,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
           <tr><td>Node SSH</td><td><kbd>s</kbd> in Nodes opens selected-node/manual-IP destination choice; Ctrl+S connects. <kbd>Shift+S</kbd> runs one remote command. Routes use installed ssh or tsh.</td></tr>
           <tr><td>Container exec</td><td><kbd>e</kbd> in Pods chooses container and <code>/bin/sh</code> or <code>/bin/bash</code>. Ctrl+S starts; the shell must exist in the image.</td></tr>
           <tr><td>TCP port-forward</td><td><kbd>p</kbd> configures a Pod or Service, namespace, and ports. Binds only <code>127.0.0.1</code>; LISTENING means kubectl opened a listener, not that the app is healthy.</td></tr>
-          <tr><td>Utility pod</td><td>Space → Create utility pod. Review namespace, name, image; type <code>RUN</code> and Ctrl+S. Default <code>busybox:1.37</code> has wget/nslookup, not curl. Use an approved toolbox image when needed.</td></tr>
+          <tr><td>Utility pod</td><td>Space → Create utility pod; F2 cycles BusyBox/Netshoot profiles. Review namespace, name, image and permissions; type <code>RUN</code> and Ctrl+S. Web Pods offers confirmed creation only; use kubectl exec for a shell and explicitly delete afterward.</td></tr>
         </tbody></table></div>
         <details class="explain"><summary>SSH route example and trust model</summary><div class="codeblock"><div class="code-label">~/.config/kube-commander/ssh.json</div><pre><code>{
   "contexts": {
@@ -233,10 +233,10 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
         <p class="small">TUI-only and disabled in demo. The Metrics view reserves <kbd>f</kbd> for its Grafana link.</p>
       </section>
 
-      <section id="workspace" class="doc" data-doc data-keywords="light dark mode themes Dracula Gruvbox Tokyo Night Catppuccin Mocha Latte Rose Pine Nord split pane F11 F12 views.yaml configurable columns JSON Pointer command log Ctrl+L">
+      <section id="workspace" class="doc" data-doc data-keywords="linear linear-light light dark mode themes Dracula Gruvbox Tokyo Night Catppuccin Mocha Latte Rose Pine Nord split pane F11 F12 views.yaml configurable columns JSON Pointer command log Ctrl+L">
         <div class="section-head"><span class="section-number">12 / MAKE IT YOURS</span><span class="keys"><kbd>Shift+T</kbd> themes <kbd>F12</kbd> split <kbd>Ctrl+L</kbd> command log</span></div>
         <h2>A workspace that fits your workflow.</h2>
-        <p>Choose Dark, Light, Dracula, Gruvbox, Tokyo Night, Catppuccin Mocha, Catppuccin Latte, Rose Pine, or Nord. Arrows preview, Enter keeps, Esc restores. Start with <code>--theme light</code> to choose a startup palette; interactive choices last for the session.</p>
+        <p>Linear is the default, sharing the website and local web dark palette. Choose Linear Light for the matching light palette, or keep using Dark, Light, Dracula, Gruvbox, Tokyo Night, Catppuccin Mocha, Catppuccin Latte, Rose Pine, or Nord. Arrows preview, Enter keeps, Esc restores. Start with <code>--theme linear-light</code> or <code>--theme dark</code> to override the default; interactive choices last for the session. The Linear palettes require a source build until a new release is published.</p>
         <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">workspace / theme selector &amp; independent split panes</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/tui-workspace.png" data-light-srcset="media/tui-workspace-light.png"><img src="media/tui-workspace.gif" data-light-src="media/tui-workspace-light.gif" width="1284" height="822" alt="Offline recording of the TUI theme selector and independent split panes" loading="lazy" decoding="async"></picture><figcaption>TUI palettes and independent panes. The website's Light/Dark button switches the page and TUI recordings together and remembers your browser preference.</figcaption></figure>
         <p><kbd>F12</kbd> splits into independent left/right views; <kbd>F11</kbd> changes the active pane. Each owns its context, namespace, filters, selection, terminal tabs, and loading. Split needs at least 130 × 19 terminal cells. Unsplit retains the right pane but pauses its automatic refresh.</p>
         <h3>Pick the columns you need</h3>
@@ -252,7 +252,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
       - {name: CPU LIMIT, path: /spec/limits/cpu}
   metrics/pods:
     columns: [NAME, NAMESPACE, CPU, MEMORY]</code></pre></div>
-        <details class="explain"><summary>Column reference and validation</summary><p>Resource columns: <code>NAME NAMESPACE IDENTITY STATUS SUMMARY TYPE API_VERSION AGE CREATED READY RESTARTS NODE INTERNAL_IP VERSION</code>. Metrics columns: <code>NAME NAMESPACE IDENTITY CPU MEMORY SAMPLE WINDOW</code>. Metrics keys are metrics/nodes, metrics/namespaces, and metrics/pods. Mixed Argo/Network tables use their short keys; Explorer accepts exact API keys or the explorer fallback.</p><p>Custom paths are JSON Pointers, not JSONPath: escape slash as <code>~1</code> and tilde as <code>~0</code>. Missing/null values show <code>-</code>; arrays/objects show placeholders. Configuration is read once at startup, affects presentation only, and is shared by split panes. Limits: 64 KiB, 1–16 unique columns per entry. Unknown fields, invalid paths, and duplicates are errors. K9s sorting/plugins and shell expressions are not imported.</p></details>
+        <details class="explain"><summary>Column reference and validation</summary><p>Resource columns: <code>NAME NAMESPACE IDENTITY STATUS SUMMARY TYPE API_VERSION AGE CREATED READY RESTARTS NODE INTERNAL_IP VERSION</code>. Metrics columns: <code>NAME NAMESPACE IDENTITY CPU MEMORY SAMPLE WINDOW</code>. Metrics keys are metrics/nodes, metrics/namespaces, and metrics/pods. Mixed Argo/Network tables use their short keys; Explorer accepts exact API keys or the explorer fallback.</p><p>Custom paths are JSON Pointers, not JSONPath: escape slash as <code>~1</code> and tilde as <code>~0</code>. Missing/null values show <code>-</code>; arrays/objects show placeholders.         Configuration is inherited by new split panes and reloads with Ctrl+R. Web View settings validates editing/file reload; errors preserve the previous configuration. Limits: 64 KiB, 1–16 unique columns per entry. Unknown fields, invalid paths, and duplicates are errors. K9s sorting/plugins and shell expressions are not imported.</p></details>
         <p><kbd>Ctrl+L</kbd> toggles an in-memory log of the latest 100 app command attempts. It includes duration and RUN/OK/ERROR/CANCEL/TIMEOUT/STOPPED status. Known sensitive values are redacted, but arbitrary names/paths may remain. It is not a persistent audit log, and terminal input, command output, and Prometheus requests are not logged.</p>
       </section>
 
@@ -284,25 +284,26 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
       <section id="web" class="doc" data-doc data-keywords="web browser localhost 127.0.0.1 port 7878 token CSP CORS dashboard local API read resources quotas Argo metrics">
         <div class="section-head"><span class="section-number">14 / ANOTHER WAY TO EXPLORE</span><span class="tag">Local web UI</span></div>
         <h2>Prefer a browser? Keep it local.</h2>
-        <p>The same Rust/kubectl backend also serves a local web interface for Overview, core resources, Argo, quota editing, metrics, and historical charts. Its shortcuts are documented in its own Keyboard shortcuts panel.</p>
+        <p>The shared Rust/kubectl backend serves local web controls for Overview, core resources, Argo, quotas, Events/RBAC, diagnostics, utility-pod creation, metrics and history. Shortcuts are documented in its Keyboard shortcuts panel.</p>
         <div class="codeblock"><div class="code-label"><span>Local browser interface</span><button class="copy" data-copy="web-command" hidden>Copy</button></div><pre><code id="web-command">kube-commander --web --context staging -n payments --port 7878
 # Open http://127.0.0.1:7878 on this machine</code></pre></div>
         <figure class="demo"><div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="demo-label">web demo / overview, inspection, Argo &amp; metrics</span></div><picture><source media="(prefers-reduced-motion: reduce)" srcset="media/web-demo.png" data-light-srcset="media/web-demo-light.png"><img src="media/web-demo.gif" data-light-src="media/web-demo-light.gif" width="1200" height="833" alt="Actual offline web recording showing dashboard, node and pod details, Argo filtering, and metrics charts" loading="lazy" decoding="async"></picture><figcaption>Actual local web demo using synthetic data, not a hosted live cluster dashboard.</figcaption></figure>
-        <p>The local web application's Light/Dark button follows your system initially and saves an explicit browser choice. This is separate from the documentation's theme and the TUI's nine palettes. <strong>Web light mode is a development change, not included in the published v0.1.0 binary.</strong> Build the current source until a new binary is released.</p>
+        <p>The local web application's Light/Dark button follows your system initially and saves an explicit browser choice. This is separate from the documentation's theme and the TUI's eleven palettes. <strong>Web light mode is a development change, not included in the published v0.1.0 binary.</strong> Build the current source until a new binary is released.</p>
         <h3 id="interface-comparison">What is available in each interface?</h3>
         <p>Both interfaces provide context/namespace selection, core resource inspection, pod log snapshots, Overview, Metrics Server data, optional Prometheus history/Grafana links, Argo inspection, and guarded quota editing. Sharing the backend does not mean every TUI feature has a web control.</p>
         <div class="table-wrap"><table><thead><tr><th>Capability</th><th>TUI</th><th>Local web interface</th></tr></thead><tbody>
-          <tr><td>Themes and layout</td><td>Nine palettes and independent split panes</td><td>Light/Dark with a saved browser preference; one workspace per page</td></tr>
+          <tr><td>Themes and layout</td><td>Eleven palettes, Linear by default, and independent split panes</td><td>Light/Dark with a saved browser preference; one workspace per page</td></tr>
           <tr><td>Resource inspection</td><td>Readable descriptions, full JSON, and on-demand relationship reports</td><td>Summary and JSON inspection; no relationship viewer</td></tr>
           <tr><td>Extended inventory</td><td>Explorer for served resources/CRDs and Network routing evidence</td><td>Core resource views, Argo, and ResourceQuotas; no Explorer or Network view</td></tr>
-          <tr><td>Workspace customization</td><td>views.yaml columns, bookmarks, and Ctrl+L command-attempt log</td><td>Not available</td></tr>
-          <tr><td>Terminals and connectivity</td><td>Local shell, SSH, container exec, port-forward, and utility-pod sessions</td><td>Not available</td></tr>
+          <tr><td>Workspace customization</td><td>Validated views.yaml columns/sorting, reload, saved preferences, bookmarks and command log</td><td>Validated columns/sorting/reload and saved panel preferences; no bookmarks or command log</td></tr>
+          <tr><td>Events, RBAC and diagnostics</td><td>Dedicated views, complete rule/event evidence, preview and confirmed local export</td><td>Dedicated forms/views, complete JSON evidence and reviewed local download</td></tr>
+          <tr><td>Terminals and connectivity</td><td>Local shell, SSH, container exec, port-forward and BusyBox/Netshoot sessions</td><td>Confirmed utility-pod creation only; exec separately and delete afterward</td></tr>
           <tr><td>Local Git repositories</td><td>File previews, diffs, external editor, and confirmed Git/PR actions</td><td>Not available</td></tr>
           <tr><td>Resource changes</td><td>Node operations, rollout restart, quota editing, plus guarded scale/delete/CronJob actions</td><td>Node cordon/uncordon/drain, deployment rollout restart, and quota editing</td></tr>
         </tbody></table></div>
         <p class="small">The documentation website's Light/Dark selector changes the page and its recordings, not an installed application's theme. The TUI's <code>--theme</code> flag does not apply to <code>--web</code>; use the local web application's own theme button.</p>
         <div class="note warning"><strong>Not a multiuser dashboard.</strong> The server binds only 127.0.0.1. Anyone or any process that can access that local port can operate using your credentials. Do not expose it through a proxy, tunnel, or port-forward, or run it on a shared machine. Host/Origin checks and per-startup API tokens are not multiuser authentication.</div>
-        <p class="small">No CDNs or telemetry. Static web assets are embedded in the binary. Explorer/Network TUI views, SSH, terminals, repository management, bookmarks, split panes, palettes, and configurable table views are not exposed by the web API. One command runs at a time; closing the page does not necessarily cancel a mutation.</p>
+        <p class="small">No CDNs or telemetry. Static web assets are embedded in the binary.         Explorer/Network TUI views, SSH, terminals, repository management, bookmarks, split panes and TUI palettes are not exposed by the web API. One command runs at a time; closing the page does not necessarily cancel a mutation.</p>
       </section>
 
       <section id="shortcuts" class="doc" data-doc data-keywords="keyboard keywords shortcuts hotkeys keybindings cheat sheet F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Ctrl Shift Tab j k g G">
@@ -310,7 +311,9 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
         <h2>Less reaching. More doing.</h2>
         <p>Keys below apply with resource focus unless stated otherwise. Terminal/form/filter input owns its keystrokes; use F7 to return from a terminal. In this documentation, <kbd>/</kbd> focuses search and <kbd>Esc</kbd> clears it.</p>
         <div class="table-wrap"><table><thead><tr><th>Keys</th><th>Action</th></tr></thead><tbody>
-          <tr><td><kbd>1</kbd> / <kbd>6</kbd></td><td>Overview / Metrics</td></tr>
+          <tr><td><kbd>1</kbd> / <kbd>6</kbd></td><td>Overview / Metrics; Left/Right selects a health card, Enter opens its list</td></tr>
+          <tr><td><kbd>Shift+E</kbd> / <kbd>Shift+B</kbd> / <kbd>Shift+F</kbd></td><td>Events / RBAC / filters or subject</td></tr>
+          <tr><td><kbd>Ctrl+S</kbd> / <kbd>Ctrl+R</kbd> / <kbd>Shift+D</kbd></td><td>Column sort / validated view reload / diagnostic preview</td></tr>
           <tr><td><kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd> / <kbd>5</kbd></td><td>Nodes / Pods / Deployments / Namespaces</td></tr>
           <tr><td><kbd>7</kbd> / <kbd>8</kbd> / <kbd>9</kbd> / <kbd>0</kbd></td><td>Quotas / Argo / Explorer / Network</td></tr>
           <tr><td><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></td><td>Next / previous view</td></tr>
@@ -351,12 +354,25 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
       <section id="configuration" class="doc" data-doc data-keywords="configuration CLI flags help version local files XDG_CONFIG_HOME links.json views.yaml ssh.json EDITOR theme refresh-seconds repos-dir links-config ssh-config views-config prometheus-ca namespace all-namespaces">
         <div class="section-head"><span class="section-number">16 / CONFIGURATION REFERENCE</span></div>
         <h2>Private settings stay private.</h2>
-        <p>Optional settings live at <code>$XDG_CONFIG_HOME/kube-commander/</code>, or <code>~/.config/kube-commander/</code>. Create files yourself and restart after editing. Missing defaults are optional; missing explicitly supplied paths and invalid configuration are errors.</p>
+        <h3>Read-only CLI, explorers and diagnostics</h3>
+        <p><kbd>Shift+E</kbd> opens Events, <kbd>Shift+B</kbd> opens RBAC, and <kbd>Shift+F</kbd> edits filters/subjects. Both have dedicated web controls. Events filter Normal/Warning, namespace, resource/reason substrings and lookback seconds; unknown/future observation times are excluded from time windows. RBAC traces users, explicitly supplied groups and namespaced service accounts through bindings, roles and grant rules, not impersonation or a full ABAC/webhook/admission authorization decision.</p>
+        <div class="codeblock"><pre><code>kube-commander info
+kube-commander get pods --context staging -n payments --sort RESTARTS --descending
+kube-commander get nodes --demo --output json
+kube-commander events --context staging --event-type Warning --since-seconds 3600
+kube-commander rbac --context staging --subject alice --groups developers
+kube-commander logs gateway --context staging -n payments
+kube-commander diagnostics --demo --select info,events --output json
+kube-commander benchmark --resources 10000 --iterations 5 --output json</code></pre></div>
+        <p><kbd>Shift+D</kbd> or web Diagnostics selects diagnostics and shows a redacted preview before explicit local export. CLI export requires <code>--file PATH --confirm-export</code> after reviewing the preview. No upload, kubeconfig contents or log collection; arbitrary messages may still contain secrets. Private filesystem exports refuse overwrite. Benchmarks measure actual TUI rendering, RSS, local-fixture production pagination and cancellation, not real API/network costs.</p>
+        <p><kbd>Ctrl+S</kbd> configures numeric-aware ascending/descending sorting; web headers toggle it. Optional <code>sort: {column: RESTARTS, descending: true}</code> accompanies a view's columns. Theme, columns, sorting and panel preferences persist locally. Node estimates optionally use sourced/dated <code>costs.json</code> or <code>--costs-config PATH</code>; monthly compute uses 730 hours, excluding storage, traffic, discounts and actual billing. Missing prices are N/A, not zero. <a href="https://github.com/asancheza/kube-commander/blob/main/README.md#node-cost-estimates">Price configuration example</a>.</p>
+        <p class="small">These features require a source build until a new binary release includes them. Utility presets explain permissions and available tools; no service-account token or privileged capabilities are added.</p>
+        <p>Optional settings live at <code>$XDG_CONFIG_HOME/kube-commander/</code>, or <code>~/.config/kube-commander/</code>.         Views reload with Ctrl+R or web View settings; bookmarks, SSH and price files still require restart. Missing defaults are optional; missing explicitly supplied paths and invalid configuration are errors.</p>
         <div class="table-wrap"><table><thead><tr><th>Setting</th><th>File or option</th><th>Reference</th></tr></thead><tbody>
           <tr><td>Bookmarks</td><td><code>links.json</code> / <code>--links-config PATH</code></td><td><a href="#links">Links</a></td></tr>
           <tr><td>Table columns</td><td><code>views.yaml</code> / <code>--views-config PATH</code></td><td><a href="#workspace">Workspace</a></td></tr>
           <tr><td>SSH routes</td><td><code>ssh.json</code> / <code>--ssh-config PATH</code></td><td><a href="#terminals">Terminals &amp; SSH</a></td></tr>
-          <tr><td>Palette</td><td><code>--theme dark|light|dracula|gruvbox|tokyo-night|catppuccin-mocha|catppuccin-latte|rose-pine|nord</code></td><td>Interactive themes are not saved</td></tr>
+          <tr><td>Palette</td><td><code>--theme linear|linear-light|dark|light|dracula|gruvbox|tokyo-night|catppuccin-mocha|catppuccin-latte|rose-pine|nord</code></td><td>          Linear by default; confirmed themes persist locally</td></tr>
           <tr><td>Connection</td><td><code>--kubeconfig PATH</code>, <code>--context NAME</code>, <code>-n NAME</code> / <code>-A</code></td><td><a href="#connect">Context selection</a></td></tr>
           <tr><td>Refresh</td><td><code>--refresh-seconds N</code> (default 15)</td><td><kbd>r</kbd> still forces a read</td></tr>
           <tr><td>Repository root</td><td><code>--repos</code>, <code>--repos-dir PATH</code>; default working directory</td><td><a href="#repositories">Local repositories</a></td></tr>
@@ -365,7 +381,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
           <tr><td>Web / offline</td><td><code>--web</code>, <code>--port 7878</code>, <code>--demo</code></td><td><a href="#web">Local web</a></td></tr>
           <tr><td>CLI reference</td><td><code>--help</code> / <code>--version</code></td><td>Options supported by your installed build</td></tr>
         </tbody></table></div>
-        <p class="small">TUI-only options cannot be combined with --web. Keep kubeconfigs, private host mappings, keys, internal bookmarks, and tokens outside the repository. No local settings are synchronized or automatically written back.</p>
+        <p class="small">TUI-only options cannot be combined with --web. Keep kubeconfigs, private host mappings, keys, internal bookmarks, and tokens outside the repository.         No settings are synchronized to Kubernetes or another machine. TUI preferences use preferences.json; web preferences use local browser storage.</p>
       </section>
 
       <section id="troubleshooting" class="doc" data-doc data-keywords="troubleshooting errors not found missing kubeconfig KUBECONFIG permissions RBAC forbidden partial unavailable metrics login SSO blank console minimum terminal unsupported limitations checksum">
@@ -379,7 +395,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
           <tr><td>PARTIAL inventory</td><td>Wait for pages; inspect <kbd>!</kbd> or the source report. Loaded counts are not complete totals. Completed pages survive a later failure.</td></tr>
           <tr><td>No metrics or history</td><td>Check Metrics Server APIs/RBAC, or your reachable Prometheus URL, pinned context, cluster label, node-exporter series, authentication, and CA.</td></tr>
           <tr><td>Routes/components missing</td><td>Check namespace and type/text filters, API discovery, and read permissions. Broaden scope explicitly for shared infrastructure; detection is evidence, not an installation guarantee.</td></tr>
-          <tr><td>New link/config not visible</td><td>Restart after editing. Check XDG/override paths and exact/wildcard precedence. Close/reopen the link menu after more Network pages arrive.</td></tr>
+          <tr><td>New link/config not visible</td><td>Views: Ctrl+R or web View settings; invalid changes preserve the previous configuration. Bookmarks/SSH/prices: restart. Check XDG/override paths and exact/wildcard precedence.</td></tr>
           <tr><td>Keys type into a shell</td><td>F7 returns focus to resources. Finish filtering or close the form before using navigation shortcuts.</td></tr>
           <tr><td>Small or blank-looking TUI</td><td>Use an interactive terminal of at least 65 × 18 cells; enlarge it for the inspector/console. Split mode needs at least 130 × 19.</td></tr>
         </tbody></table></div>
