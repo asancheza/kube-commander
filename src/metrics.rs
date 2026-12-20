@@ -184,6 +184,8 @@ pub struct VolumeSummary {
     pub total: usize,
     pub bound: usize,
     pub available: usize,
+    /// Not yet available, or a phase this version does not know.
+    pub pending: usize,
     pub released: usize,
     pub failed: usize,
 }
@@ -191,6 +193,7 @@ absorb!(VolumeSummary {
     total,
     bound,
     available,
+    pending,
     released,
     failed
 });
@@ -696,7 +699,7 @@ pub fn volume_summary(value: &Value) -> Result<VolumeSummary> {
             "Available" => summary.available += 1,
             "Released" => summary.released += 1,
             "Failed" => summary.failed += 1,
-            _ => {}
+            _ => summary.pending += 1,
         }
     }
     Ok(summary)
@@ -999,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_phases_treat_unbound_claims_as_pending() {
+    fn storage_phases_treat_unbound_or_unknown_as_pending() {
         let claims = json!({"items":[
             {"status":{"phase":"Bound"}},
             {"status":{"phase":"Pending"}},
@@ -1020,14 +1023,16 @@ mod tests {
             {"status":{"phase":"Available"}},
             {"status":{"phase":"Released"}},
             {"status":{"phase":"Failed"}},
-            {"status":{"phase":"Pending"}}
+            {"status":{"phase":"Pending"}},
+            {"status":{"phase":"SomethingNew"}}
         ]});
         assert_eq!(
             volume_summary(&volumes).unwrap(),
             VolumeSummary {
-                total: 5,
+                total: 6,
                 bound: 1,
                 available: 1,
+                pending: 2,
                 released: 1,
                 failed: 1
             }

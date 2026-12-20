@@ -130,6 +130,8 @@ Detection includes components such as KEDA, Karpenter, Cilium, Contour, Grafana,
 
 The Overview component panel packs whole names into multiple rows using display widths, preserving namespace-hint markers. Its height grows within the dashboard's remaining budget; an explicit `+N more` row accounts for any hidden components. Partial scans retain their label and loaded count. The existing `i` text viewer contains every component and its evidence and supports arrows, PgUp/PgDn, and Home/End without additional Kubernetes requests.
 
+The TUI shows the StatefulSet, DaemonSet, ReplicaSet, Job, PVC and PV summaries at every terminal height, in one of three forms: a detailed Controllers/Storage row when the dashboard has room for it, a one-line strip (`STS 1/2   DS 2/2   …   Jobs 1 failed   PVC 3/4`) when it does not, and, below the dashboard's minimum height, the compact "cluster at a glance" list, which flows the summaries across the width when there are too few rows for one per line and always keeps the key hint on the last row. Counts that need attention (degraded, failed, pending, lost) are orange in every form.
+
 These are hints, not an authoritative installation or health inventory. Namespace filtering limits the evidence, an empty namespace is not examined through pod scanning, renamed workloads can be missed, and a matching namespace alone does not prove installation. Component detection does not provide cloud credentials.
 
 ### The Argo tab uses API discovery, not pod-name guesses

@@ -508,9 +508,9 @@ function renderTelemetry() {
       metricCard("STATEFULSETS",data.statefulsets,replicas,replicaDetail),
       metricCard("DAEMONSETS",data.daemonsets,replicas,replicaDetail),
       metricCard("REPLICASETS",data.replicasets,replicas,replicaDetail),
-      metricCard("JOBS",data.jobs,(d)=>String(d.total),(d)=>`${d.active} active · ${d.succeeded} complete · ${d.failed} failed${plural(d.suspended,"suspended")} · ${scope}`),
+      metricCard("JOBS",data.jobs,(d)=>String(d.total),(d)=>d.total?`${d.active} active · ${d.succeeded} complete · ${d.failed} failed${plural(d.suspended,"suspended")} · ${scope}`:`none · ${scope}`),
       metricCard("PERSISTENT VOLUME CLAIMS",data.volume_claims,(d)=>`${d.bound} / ${d.total}`,(d)=>`bound${plural(d.pending,"pending")}${plural(d.lost,"lost")} · ${scope}`),
-      metricCard("PERSISTENT VOLUMES",data.volumes,(d)=>`${d.bound} / ${d.total}`,(d)=>`bound${plural(d.available,"available")}${plural(d.released,"released")}${plural(d.failed,"failed")} · cluster-wide`),
+      metricCard("PERSISTENT VOLUMES",data.volumes,(d)=>`${d.bound} / ${d.total}`,(d)=>`bound${plural(d.available,"available")}${plural(d.pending,"pending")}${plural(d.released,"released")}${plural(d.failed,"failed")} · cluster-wide`),
     );
     const attention=[
       (d)=>d.degraded>0,(d)=>d.degraded>0,(d)=>d.degraded>0,

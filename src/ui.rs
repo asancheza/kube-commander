@@ -940,10 +940,12 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         area = sections[1];
     }
     let card_height = 5;
-    let dashboard_height = card_height * 2 + 8;
-    // Controllers and storage get their own row when the terminal is tall enough.
+    // Cards, capacity and warnings, plus the controllers/storage row: a one-line
+    // strip at minimum, the detailed row when the terminal is tall enough.
+    let strip_height = 3;
     let inventory_height = 6;
-    let full_height = dashboard_height + inventory_height + 1;
+    let dashboard_height = card_height * 2 + 8 + strip_height + 1;
+    let full_height = card_height * 2 + 8 + inventory_height + 1;
     let fields = [
         format!("Context: {}", app.target.context),
         format!("Cluster: {}", cluster_info_value(&overview.cluster.name)),
@@ -998,7 +1000,8 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     }
     area = parts[1];
     if area.height >= 12 {
-        let gap = u16::from(area.height >= dashboard_height + 4);
+        // The components panel needs at least 3 rows, plus 1 for the gap when
+        // there is room for one; derive both from the same reservation.
         let reserved = if area.height >= full_height + 3 {
             full_height
         } else if area.height >= dashboard_height + 3 {
@@ -1006,6 +1009,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         } else {
             8
         };
+        let gap = u16::from(reserved != 8 && area.height >= reserved + 4);
         let lines = component_lines(
             &overview.components,
             area.width.saturating_sub(2),
@@ -1041,56 +1045,26 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         area = parts[1];
     }
     if area.height < dashboard_height {
-        let muted = Style::default().fg(MUTED);
-        let lines = vec![
-            Line::styled("OVERVIEW · enlarge terminal for dashboard cards", muted),
-            inventory_line(app, "Nodes", &overview.nodes, |d| {
-                (
-                    format!("{}/{} Ready", d.ready, d.total),
-                    d.ready < d.total || d.cordoned > 0,
-                )
-            }),
-            inventory_line(app, "Pods", &overview.pods, |d| {
-                (
-                    format!("{} total · {} unhealthy", d.total, d.unhealthy),
-                    d.unhealthy > 0,
-                )
-            }),
-            inventory_line(app, "Deployments", &overview.deployments, |d| {
-                (
-                    format!("{} total · {} progressing", d.total, d.progressing),
-                    d.progressing > 0,
-                )
-            }),
-            inventory_line(app, "StatefulSets", &overview.statefulsets, replica_text),
-            inventory_line(app, "DaemonSets", &overview.daemonsets, replica_text),
-            inventory_line(app, "ReplicaSets", &overview.replicasets, replica_text),
-            inventory_line(app, "Jobs", &overview.jobs, job_text),
-            inventory_line(app, "PVCs", &overview.volume_claims, claim_text),
-            inventory_line(app, "PVs", &overview.volumes, volume_text),
-            Line::default(),
-            Line::styled("i components · F3 snapshot · 6 Metrics", muted),
-        ];
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(block(" CLUSTER AT A GLANCE ")),
-            area,
-        );
+        draw_compact_overview(frame, app, overview, area);
         return;
     }
-    let show_inventory = area.height >= full_height;
-    let mut rows = vec![
+    let detailed = area.height >= full_height;
+    let sections = Layout::vertical([
         Constraint::Length(card_height),
         Constraint::Length(card_height),
-    ];
-    if show_inventory {
-        rows.push(Constraint::Length(inventory_height));
-    }
-    rows.push(Constraint::Min(6));
-    let sections = Layout::vertical(rows).spacing(1).split(area);
-    if show_inventory {
+        Constraint::Length(if detailed {
+            inventory_height
+        } else {
+            strip_height
+        }),
+        Constraint::Min(6),
+    ])
+    .spacing(1)
+    .split(area);
+    if detailed {
         draw_inventory(frame, app, overview, sections[2]);
+    } else {
+        draw_inventory_strip(frame, app, overview, sections[2]);
     }
     let cards = Layout::horizontal([Constraint::Ratio(1, 3); 3])
         .spacing(1)
@@ -1184,7 +1158,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     }
     let events = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
         .spacing(1)
-        .split(sections[sections.len() - 1]);
+        .split(sections[3]);
     let groups = app.warning_groups();
     let sample_count = overview.events.data().map_or(0, Vec::len);
     let title = format!(
@@ -1361,7 +1335,7 @@ fn draw_inventory(frame: &mut Frame, app: &App, overview: &Overview, area: Rect)
         Line::styled(" PVs are cluster-wide", Style::default().fg(MUTED)),
     ];
     frame.render_widget(
-        Paragraph::new(controllers).block(block(" ⧉ CONTROLLERS · workload scope ")),
+        Paragraph::new(controllers).block(block(" ▦ CONTROLLERS · workload scope ")),
         halves[0],
     );
     frame.render_widget(
@@ -1370,14 +1344,134 @@ fn draw_inventory(frame: &mut Frame, app: &App, overview: &Overview, area: Rect)
     );
 }
 
-/// One labelled row of the controllers or storage card. `render` returns the
-/// counts and whether they need attention.
-fn inventory_line<T>(
+/// The controllers and storage row squeezed into one line, for terminals too
+/// short for [`draw_inventory`].
+fn draw_inventory_strip(frame: &mut Frame, app: &App, overview: &Overview, area: Rect) {
+    let segments = [
+        summary_span(app, "STS", &overview.statefulsets, replica_short),
+        summary_span(app, "DS", &overview.daemonsets, replica_short),
+        summary_span(app, "RS", &overview.replicasets, replica_short),
+        summary_span(app, "Jobs", &overview.jobs, job_short),
+        summary_span(app, "PVC", &overview.volume_claims, claim_short),
+        summary_span(app, "PV", &overview.volumes, volume_short),
+    ];
+    let mut spans = Vec::new();
+    for (index, segment) in segments.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.extend(segment);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).block(block(
+            " ▦ CONTROLLERS & STORAGE · ready / bound · enlarge for detail ",
+        )),
+        area,
+    );
+}
+
+/// The Overview for terminals too short for dashboard cards. Lists every
+/// summary one per line when there is room, otherwise flows them across the
+/// width; the key hint stays on the last row either way.
+fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area: Rect) {
+    let muted = Style::default().fg(MUTED);
+    let summaries: Vec<(&str, Vec<Span<'static>>)> = vec![
+        (
+            "Nodes",
+            summary_span(app, "", &overview.nodes, |d| {
+                (
+                    format!("{}/{} Ready", d.ready, d.total),
+                    d.ready < d.total || d.cordoned > 0,
+                )
+            }),
+        ),
+        (
+            "Pods",
+            summary_span(app, "", &overview.pods, |d| {
+                (
+                    format!("{} total · {} unhealthy", d.total, d.unhealthy),
+                    d.unhealthy > 0,
+                )
+            }),
+        ),
+        (
+            "Deployments",
+            summary_span(app, "", &overview.deployments, |d| {
+                (
+                    format!("{} total · {} progressing", d.total, d.progressing),
+                    d.progressing > 0,
+                )
+            }),
+        ),
+        (
+            "StatefulSets",
+            summary_span(app, "", &overview.statefulsets, replica_text),
+        ),
+        (
+            "DaemonSets",
+            summary_span(app, "", &overview.daemonsets, replica_text),
+        ),
+        (
+            "ReplicaSets",
+            summary_span(app, "", &overview.replicasets, replica_text),
+        ),
+        ("Jobs", summary_span(app, "", &overview.jobs, job_text)),
+        (
+            "PVCs",
+            summary_span(app, "", &overview.volume_claims, claim_text),
+        ),
+        ("PVs", summary_span(app, "", &overview.volumes, volume_text)),
+    ];
+    let rows = usize::from(area.height.saturating_sub(2));
+    let width = usize::from(area.width.saturating_sub(2));
+    let hint = Line::styled("i components · F3 snapshot · 6 Metrics", muted);
+    let title = Line::styled("OVERVIEW · enlarge terminal for dashboard cards", muted);
+    let mut lines = if rows >= summaries.len() + 3 {
+        let mut lines = vec![title];
+        for (label, value) in summaries {
+            let mut spans = vec![Span::styled(format!(" {label:<13}"), muted)];
+            spans.extend(value);
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::default());
+        lines
+    } else {
+        let mut lines = vec![Line::default()];
+        for (label, value) in summaries {
+            let mut segment = vec![Span::styled(format!("{label} "), muted)];
+            segment.extend(value);
+            let segment = Line::from(segment);
+            let line = lines.last_mut().expect("Compact overview has a line");
+            if line.width() > 0 && line.width() + 3 + segment.width() > width {
+                lines.push(segment);
+            } else {
+                if line.width() > 0 {
+                    line.spans.push(Span::styled(" │ ", muted));
+                }
+                line.spans.extend(segment.spans);
+            }
+        }
+        if rows > lines.len() + 1 {
+            lines.insert(0, title);
+        }
+        lines
+    };
+    lines.truncate(rows.saturating_sub(1));
+    lines.push(hint);
+    frame.render_widget(
+        Paragraph::new(lines).block(block(" CLUSTER AT A GLANCE ")),
+        area,
+    );
+}
+
+/// A summary value (optionally after a muted label) coloured by its state:
+/// a spinner while loading, orange when it needs attention or is unavailable.
+fn summary_span<T>(
     app: &App,
     label: &str,
     section: &Availability<T>,
     render: fn(&T) -> (String, bool),
-) -> Line<'static> {
+) -> Vec<Span<'static>> {
     let (text, color) = match section.data() {
         Some(data) => {
             let (text, attention) = render(data);
@@ -1390,10 +1484,59 @@ fn inventory_line<T>(
         None if section.is_loading() => (format!("{} Loading", spinner(app)), MUTED),
         None => (unavailable(section), ORANGE),
     };
-    Line::from(vec![
-        Span::styled(format!(" {label:<13}"), Style::default().fg(MUTED)),
-        Span::styled(text, Style::default().fg(color)),
-    ])
+    let mut spans = Vec::new();
+    if !label.is_empty() {
+        spans.push(Span::styled(
+            format!("{label} "),
+            Style::default().fg(MUTED),
+        ));
+    }
+    spans.push(Span::styled(text, Style::default().fg(color)));
+    spans
+}
+
+fn replica_short(d: &ReplicaSummary) -> (String, bool) {
+    if d.total == d.idle {
+        return ("none".into(), false);
+    }
+    (format!("{}/{}", d.ready, d.total - d.idle), d.degraded > 0)
+}
+
+fn job_short(d: &JobSummary) -> (String, bool) {
+    let text = if d.failed > 0 {
+        format!("{} failed", d.failed)
+    } else if d.active > 0 {
+        format!("{} active", d.active)
+    } else if d.total == 0 {
+        "none".into()
+    } else {
+        format!("{} done", d.succeeded)
+    };
+    (text, d.failed > 0)
+}
+
+fn claim_short(d: &ClaimSummary) -> (String, bool) {
+    (format!("{}/{}", d.bound, d.total), d.pending + d.lost > 0)
+}
+
+fn volume_short(d: &VolumeSummary) -> (String, bool) {
+    (format!("{}/{}", d.bound, d.total), d.failed > 0)
+}
+
+/// One labelled row of the controllers or storage card. `render` returns the
+/// counts and whether they need attention.
+fn inventory_line<T>(
+    app: &App,
+    label: &str,
+    section: &Availability<T>,
+    render: fn(&T) -> (String, bool),
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!(" {label:<13}"),
+        Style::default().fg(MUTED),
+    )];
+    spans.extend(summary_span(app, "", section, render));
+    Line::from(spans)
 }
 
 /// Appends ` · {count} {label}` for each non-zero count.
@@ -1450,6 +1593,7 @@ fn volume_text(d: &VolumeSummary) -> (String, bool) {
         format!("{}/{} bound", d.bound, d.total),
         &[
             (d.available, "available"),
+            (d.pending, "pending"),
             (d.released, "released"),
             (d.failed, "failed"),
         ],
@@ -3314,60 +3458,104 @@ mod tests {
     }
 
     #[test]
-    fn overview_shows_controllers_and_storage_when_tall_and_drops_them_when_short() {
+    fn overview_shows_controllers_and_storage_at_every_terminal_height() {
         let mut app = App::new(None, true, None);
         app.start(Some("demo-europe".into()));
         let render = |width, height| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
-            terminal
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let detailed = [
+            "CONTROLLERS · workload scope",
+            "1/2 ready · 1 degraded",
+            "2/2 ready",
+            "1/2 ready · 1 degraded · 1 idle",
+            "1 active · 1 complete · 1 failed",
+            "3/4 bound · 1 pending",
+            "3/4 bound · 1 released",
+        ];
+        let strip = [
+            "STS 1/2",
+            "DS 2/2",
+            "RS 1/2",
+            "Jobs 1 failed",
+            "PVC 3/4",
+            "PV 3/4",
+        ];
+        // Every height from 80x24 up must show all six summaries one way or another.
+        for height in 24..=70 {
+            let screen = render(140, height);
+            let compact =
+                screen.contains("enlarge terminal") || screen.contains("CLUSTER AT A GLANCE");
+            let expected: &[&str] = if compact {
+                &[
+                    "StatefulSets",
+                    "DaemonSets",
+                    "ReplicaSets",
+                    "Jobs",
+                    "PVCs",
+                    "PVs",
+                ]
+            } else if screen.contains("CONTROLLERS & STORAGE") {
+                &strip
+            } else {
+                &detailed
+            };
+            for text in expected {
+                assert!(
+                    screen.contains(text),
+                    "height {height}: missing {text:?}\n{screen}"
+                );
+            }
+            if !compact {
+                assert!(screen.contains("CPU UTILIZATION") && screen.contains("WARNINGS"));
+            }
+        }
+        assert!(render(140, 70).contains("CONTROLLERS · workload scope"));
+        assert!(render(140, 36).contains("CONTROLLERS & STORAGE"));
+        // The smallest common terminal: every summary and the key hint survive.
+        let small = render(80, 24);
+        assert!(small.contains("CLUSTER AT A GLANCE"), "{small}");
+        for text in [
+            "Nodes 2/2 Ready",
+            "StatefulSets 1/2 ready",
+            "Jobs 1 active · 1 complete · 1 failed",
+            "PVs 3/4 bound",
+            "i components · F3 snapshot",
+        ] {
+            assert!(small.contains(text), "80x24 missing {text:?}\n{small}");
+        }
+    }
+
+    #[test]
+    fn components_panel_never_collapses_without_making_room_for_the_dashboard() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        for height in 24..=70 {
+            let mut terminal = Terminal::new(TestBackend::new(140, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let screen = terminal
                 .backend()
                 .buffer()
                 .content
                 .iter()
                 .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
-        let tall = render(140, 60);
-        for expected in [
-            "CONTROLLERS",
-            "StatefulSets",
-            "1/2 ready · 1 degraded",
-            "DaemonSets",
-            "ReplicaSets",
-            "1/2 ready · 1 degraded · 1 idle",
-            "1 active · 1 complete · 1 failed",
-            "3/4 bound · 1 pending",
-            "3/4 bound · 1 released",
-            "CPU UTILIZATION",
-            "WARNINGS",
-        ] {
-            assert!(tall.contains(expected), "missing {expected:?}");
-        }
-        let short = render(140, 34);
-        assert!(!short.contains("CONTROLLERS"));
-        assert!(short.contains("CPU UTILIZATION") && short.contains("WARNINGS"));
-        let compact = render(140, 30);
-        assert!(compact.contains("enlarge terminal"));
-        for expected in [
-            "2/2 Ready",
-            "1 progressing",
-            "1/2 ready · 1 degraded",
-            "1 active · 1 complete · 1 failed",
-            "3/4 bound · 1 pending",
-            "3/4 bound · 1 released",
-        ] {
-            let rows: Vec<String> = compact
-                .chars()
-                .collect::<Vec<_>>()
-                .chunks(140)
-                .map(|row| row.iter().collect())
-                .collect();
-            assert!(
-                compact.contains(expected),
-                "compact view missing {expected:?}:\n{}",
-                rows.join("\n")
-            );
+                .collect::<String>();
+            if screen.contains("+") && screen.contains("more · i shows all components") {
+                assert!(
+                    screen.contains("CONTROLLERS · workload scope"),
+                    "height {height}: components collapsed but the detailed row is still hidden"
+                );
+            }
         }
     }
 
@@ -3434,7 +3622,9 @@ mod tests {
             assert!(text.contains("CPU UTILIZATION") && text.contains("WARNINGS"));
             assert!(!text.contains("more · i"));
         }
-        let mut terminal = Terminal::new(TestBackend::new(65, 22)).unwrap();
+        // The smallest Overview area that still fits the dashboard and its
+        // controllers/storage strip once components collapse to one row.
+        let mut terminal = Terminal::new(TestBackend::new(65, 26)).unwrap();
         terminal
             .draw(|frame| draw_overview(frame, &app, frame.area()))
             .unwrap();
@@ -3447,6 +3637,7 @@ mod tests {
             .collect::<String>();
         assert!(text.contains("+22 more · i shows all components"));
         assert!(text.contains("CPU UTILIZATION") && text.contains("WARNINGS"));
+        assert!(text.contains("STS 1/2") && text.contains("PV 3/4"));
         app.key(crossterm::event::KeyEvent::from(
             crossterm::event::KeyCode::Char('i'),
         ));
