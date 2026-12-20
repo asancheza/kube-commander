@@ -11,7 +11,10 @@ use ratatui::{
 
 use crate::{
     app::{App, Modal, View},
-    metrics::{Availability, Usage, namespace_usage},
+    metrics::{
+        Availability, ClaimSummary, JobSummary, Overview, ReplicaSummary, Usage, VolumeSummary,
+        namespace_usage,
+    },
     model::Kind,
 };
 
@@ -938,6 +941,9 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     }
     let card_height = 5;
     let dashboard_height = card_height * 2 + 8;
+    // Controllers and storage get their own row when the terminal is tall enough.
+    let inventory_height = 6;
+    let full_height = dashboard_height + inventory_height + 1;
     let fields = [
         format!("Context: {}", app.target.context),
         format!("Cluster: {}", cluster_info_value(&overview.cluster.name)),
@@ -993,7 +999,9 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     area = parts[1];
     if area.height >= 12 {
         let gap = u16::from(area.height >= dashboard_height + 4);
-        let reserved = if area.height >= dashboard_height + 3 {
+        let reserved = if area.height >= full_height + 3 {
+            full_height
+        } else if area.height >= dashboard_height + 3 {
             dashboard_height
         } else {
             8
@@ -1033,32 +1041,57 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         area = parts[1];
     }
     if area.height < dashboard_height {
-        let body = format!(
-            "OVERVIEW · enlarge terminal for dashboard cards\n\n{}\n{}\n\ni components · F3 snapshot · 6 Metrics",
-            overview.nodes.data().map_or_else(
-                || unavailable(&overview.nodes),
-                |d| format!("Nodes  {}/{} Ready", d.ready, d.total)
-            ),
-            overview.pods.data().map_or_else(
-                || unavailable(&overview.pods),
-                |d| format!("Pods   {} total · {} unhealthy", d.total, d.unhealthy)
-            )
-        );
+        let muted = Style::default().fg(MUTED);
+        let lines = vec![
+            Line::styled("OVERVIEW · enlarge terminal for dashboard cards", muted),
+            inventory_line(app, "Nodes", &overview.nodes, |d| {
+                (
+                    format!("{}/{} Ready", d.ready, d.total),
+                    d.ready < d.total || d.cordoned > 0,
+                )
+            }),
+            inventory_line(app, "Pods", &overview.pods, |d| {
+                (
+                    format!("{} total · {} unhealthy", d.total, d.unhealthy),
+                    d.unhealthy > 0,
+                )
+            }),
+            inventory_line(app, "Deployments", &overview.deployments, |d| {
+                (
+                    format!("{} total · {} progressing", d.total, d.progressing),
+                    d.progressing > 0,
+                )
+            }),
+            inventory_line(app, "StatefulSets", &overview.statefulsets, replica_text),
+            inventory_line(app, "DaemonSets", &overview.daemonsets, replica_text),
+            inventory_line(app, "ReplicaSets", &overview.replicasets, replica_text),
+            inventory_line(app, "Jobs", &overview.jobs, job_text),
+            inventory_line(app, "PVCs", &overview.volume_claims, claim_text),
+            inventory_line(app, "PVs", &overview.volumes, volume_text),
+            Line::default(),
+            Line::styled("i components · F3 snapshot · 6 Metrics", muted),
+        ];
         frame.render_widget(
-            Paragraph::new(body)
+            Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .block(block(" CLUSTER AT A GLANCE ")),
             area,
         );
         return;
     }
-    let sections = Layout::vertical([
+    let show_inventory = area.height >= full_height;
+    let mut rows = vec![
         Constraint::Length(card_height),
         Constraint::Length(card_height),
-        Constraint::Min(6),
-    ])
-    .spacing(1)
-    .split(area);
+    ];
+    if show_inventory {
+        rows.push(Constraint::Length(inventory_height));
+    }
+    rows.push(Constraint::Min(6));
+    let sections = Layout::vertical(rows).spacing(1).split(area);
+    if show_inventory {
+        draw_inventory(frame, app, overview, sections[2]);
+    }
     let cards = Layout::horizontal([Constraint::Ratio(1, 3); 3])
         .spacing(1)
         .split(sections[0]);
@@ -1151,7 +1184,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
     }
     let events = Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)])
         .spacing(1)
-        .split(sections[2]);
+        .split(sections[sections.len() - 1]);
     let groups = app.warning_groups();
     let sample_count = overview.events.data().map_or(0, Vec::len);
     let title = format!(
@@ -1309,6 +1342,119 @@ fn component_lines(
         ));
     }
     rows.into_iter().map(|(row, _)| Line::from(row)).collect()
+}
+
+/// The controllers and storage row of the Overview dashboard.
+fn draw_inventory(frame: &mut Frame, app: &App, overview: &Overview, area: Rect) {
+    let halves = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .spacing(1)
+        .split(area);
+    let controllers = vec![
+        inventory_line(app, "StatefulSets", &overview.statefulsets, replica_text),
+        inventory_line(app, "DaemonSets", &overview.daemonsets, replica_text),
+        inventory_line(app, "ReplicaSets", &overview.replicasets, replica_text),
+        inventory_line(app, "Jobs", &overview.jobs, job_text),
+    ];
+    let storage = vec![
+        inventory_line(app, "PVCs", &overview.volume_claims, claim_text),
+        inventory_line(app, "PVs", &overview.volumes, volume_text),
+        Line::styled(" PVs are cluster-wide", Style::default().fg(MUTED)),
+    ];
+    frame.render_widget(
+        Paragraph::new(controllers).block(block(" ⧉ CONTROLLERS · workload scope ")),
+        halves[0],
+    );
+    frame.render_widget(
+        Paragraph::new(storage).block(block(" ▤ STORAGE ")),
+        halves[1],
+    );
+}
+
+/// One labelled row of the controllers or storage card. `render` returns the
+/// counts and whether they need attention.
+fn inventory_line<T>(
+    app: &App,
+    label: &str,
+    section: &Availability<T>,
+    render: fn(&T) -> (String, bool),
+) -> Line<'static> {
+    let (text, color) = match section.data() {
+        Some(data) => {
+            let (text, attention) = render(data);
+            if section.is_partial() {
+                (format!("{text} · PARTIAL"), MUTED)
+            } else {
+                (text, if attention { ORANGE } else { TEXT })
+            }
+        }
+        None if section.is_loading() => (format!("{} Loading", spinner(app)), MUTED),
+        None => (unavailable(section), ORANGE),
+    };
+    Line::from(vec![
+        Span::styled(format!(" {label:<13}"), Style::default().fg(MUTED)),
+        Span::styled(text, Style::default().fg(color)),
+    ])
+}
+
+/// Appends ` · {count} {label}` for each non-zero count.
+fn with_counts(mut text: String, counts: &[(usize, &str)]) -> String {
+    for (count, label) in counts {
+        if *count > 0 {
+            text.push_str(&format!(" · {count} {label}"));
+        }
+    }
+    text
+}
+
+fn replica_text(d: &ReplicaSummary) -> (String, bool) {
+    if d.total == 0 {
+        return ("none".into(), false);
+    }
+    let text = with_counts(
+        format!("{}/{} ready", d.ready, d.total - d.idle),
+        &[(d.degraded, "degraded"), (d.idle, "idle")],
+    );
+    (text, d.degraded > 0)
+}
+
+fn job_text(d: &JobSummary) -> (String, bool) {
+    if d.total == 0 {
+        return ("none".into(), false);
+    }
+    let text = with_counts(
+        format!(
+            "{} active · {} complete · {} failed",
+            d.active, d.succeeded, d.failed
+        ),
+        &[(d.suspended, "suspended")],
+    );
+    (text, d.failed > 0)
+}
+
+fn claim_text(d: &ClaimSummary) -> (String, bool) {
+    if d.total == 0 {
+        return ("none".into(), false);
+    }
+    let text = with_counts(
+        format!("{}/{} bound", d.bound, d.total),
+        &[(d.pending, "pending"), (d.lost, "lost")],
+    );
+    (text, d.pending + d.lost > 0)
+}
+
+fn volume_text(d: &VolumeSummary) -> (String, bool) {
+    if d.total == 0 {
+        return ("none".into(), false);
+    }
+    let text = with_counts(
+        format!("{}/{} bound", d.bound, d.total),
+        &[
+            (d.available, "available"),
+            (d.released, "released"),
+            (d.failed, "failed"),
+        ],
+    );
+    (text, d.failed > 0)
 }
 
 fn stat_card<T>(
@@ -3168,6 +3314,64 @@ mod tests {
     }
 
     #[test]
+    fn overview_shows_controllers_and_storage_when_tall_and_drops_them_when_short() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        let render = |width, height| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let tall = render(140, 60);
+        for expected in [
+            "CONTROLLERS",
+            "StatefulSets",
+            "1/2 ready · 1 degraded",
+            "DaemonSets",
+            "ReplicaSets",
+            "1/2 ready · 1 degraded · 1 idle",
+            "1 active · 1 complete · 1 failed",
+            "3/4 bound · 1 pending",
+            "3/4 bound · 1 released",
+            "CPU UTILIZATION",
+            "WARNINGS",
+        ] {
+            assert!(tall.contains(expected), "missing {expected:?}");
+        }
+        let short = render(140, 34);
+        assert!(!short.contains("CONTROLLERS"));
+        assert!(short.contains("CPU UTILIZATION") && short.contains("WARNINGS"));
+        let compact = render(140, 30);
+        assert!(compact.contains("enlarge terminal"));
+        for expected in [
+            "2/2 Ready",
+            "1 progressing",
+            "1/2 ready · 1 degraded",
+            "1 active · 1 complete · 1 failed",
+            "3/4 bound · 1 pending",
+            "3/4 bound · 1 released",
+        ] {
+            let rows: Vec<String> = compact
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(140)
+                .map(|row| row.iter().collect())
+                .collect();
+            assert!(
+                compact.contains(expected),
+                "compact view missing {expected:?}:\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    #[test]
     fn overview_wraps_components_without_clipping_names_or_hiding_dashboard_cards() {
         let names = [
             "Alertmanager",
@@ -3330,7 +3534,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(first.contains("1/8 sources checked"));
+        assert!(first.contains("1/14 sources checked"));
         assert!(first.contains("2 / 2"));
         assert!(first.contains("WARNING EVENTS · pending"));
         assert!(first.contains("1600 loaded"));

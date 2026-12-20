@@ -279,6 +279,9 @@ dialog input { width: 100%; padding: 10px; font: 12px var(--mono); }
 .muted, .telemetry-scope { color: var(--muted); font-size: 11px; line-height: 1.8; }
 .metric-error { max-height: 140px; overflow: auto; color: var(--amber); font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
 .metric-unavailable .metric-value { color: var(--amber); }
+.metric-attention { border-color: var(--amber-border); }
+.metric-attention .metric-value { color: var(--amber); }
+.overview-subheading { margin: 28px 0 0; color: var(--muted); font-size: 11px; font-weight: 500; letter-spacing: .08em; text-transform: uppercase; }
 .metric-table-wrap { max-height: 430px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
 .metric-table-wrap td:last-child { min-width: 180px; max-width: 500px; white-space: normal; line-height: 1.7; overflow-wrap: anywhere; }
 .source-error { margin: 12px 0; padding: 16px; border: 1px solid var(--amber-border); border-radius: 6px; background: var(--amber-bg); color: var(--amber); overflow-wrap: anywhere; }

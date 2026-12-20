@@ -1322,6 +1322,78 @@ impl Backend {
                         .and_then(|v| metrics::deployment_summary(&v)),
                 );
                 self.report_overview(&overview)?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "statefulsets",
+                        api: "/apis/apps/v1",
+                        namespaced: true,
+                        summarize: metrics::statefulset_summary,
+                        absorb: metrics::ReplicaSummary::absorb,
+                        slot: |o| &mut o.statefulsets,
+                    },
+                )?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "daemonsets",
+                        api: "/apis/apps/v1",
+                        namespaced: true,
+                        summarize: metrics::daemonset_summary,
+                        absorb: metrics::ReplicaSummary::absorb,
+                        slot: |o| &mut o.daemonsets,
+                    },
+                )?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "replicasets",
+                        api: "/apis/apps/v1",
+                        namespaced: true,
+                        summarize: metrics::replicaset_summary,
+                        absorb: metrics::ReplicaSummary::absorb,
+                        slot: |o| &mut o.replicasets,
+                    },
+                )?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "jobs",
+                        api: "/apis/batch/v1",
+                        namespaced: true,
+                        summarize: metrics::job_summary,
+                        absorb: metrics::JobSummary::absorb,
+                        slot: |o| &mut o.jobs,
+                    },
+                )?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "persistentvolumeclaims",
+                        api: "/api/v1",
+                        namespaced: true,
+                        summarize: metrics::claim_summary,
+                        absorb: metrics::ClaimSummary::absorb,
+                        slot: |o| &mut o.volume_claims,
+                    },
+                )?;
+                self.overview_tally(
+                    &target,
+                    &mut overview,
+                    &OverviewTally {
+                        resource: "persistentvolumes",
+                        api: "/api/v1",
+                        namespaced: false,
+                        summarize: metrics::volume_summary,
+                        absorb: metrics::VolumeSummary::absorb,
+                        slot: |o| &mut o.volumes,
+                    },
+                )?;
                 overview.live.pods = Availability::from_result(
                     self.raw_metrics(&target, true)
                         .and_then(|v| metrics::parse_usage(&v, true)),
@@ -1590,6 +1662,37 @@ impl Backend {
             }
             self.report_overview(overview)
         })
+    }
+
+    /// Reads one Overview inventory page by page, publishing a `Partial` running
+    /// total after each page. A read failure only marks this card unavailable.
+    fn overview_tally<T>(
+        &self,
+        target: &Target,
+        overview: &mut Overview,
+        tally: &OverviewTally<T>,
+    ) -> Result<()> {
+        let streaming = self.overview_updates.is_some();
+        let result = self.read_api_list_pages(
+            target,
+            tally.resource,
+            tally.namespaced,
+            tally.api,
+            |items| {
+                if !streaming {
+                    return Ok(());
+                }
+                let mut data = (tally.summarize)(&serde_json::json!({"items":items}))?;
+                if let Some(previous) = (tally.slot)(overview).data() {
+                    (tally.absorb)(&mut data, previous);
+                }
+                *(tally.slot)(overview) = Availability::Partial { data };
+                self.report_overview(overview)
+            },
+        );
+        *(tally.slot)(overview) =
+            Availability::from_result(result.and_then(|value| (tally.summarize)(&value)));
+        self.report_overview(overview)
     }
 
     fn overview_events(&self, target: &Target, overview: &mut Overview) -> Result<()> {
@@ -2120,6 +2223,16 @@ fn write_private_json(value: &Value) -> Result<tempfile::NamedTempFile> {
     serde_json::to_writer(&mut file, value)?;
     file.flush()?;
     Ok(file)
+}
+
+/// One Overview inventory card: where to list it and how to count it.
+struct OverviewTally<T> {
+    resource: &'static str,
+    api: &'static str,
+    namespaced: bool,
+    summarize: fn(&Value) -> Result<T>,
+    absorb: fn(&mut T, &T),
+    slot: fn(&mut Overview) -> &mut Availability<T>,
 }
 
 #[cfg(test)]
@@ -3207,11 +3320,11 @@ esac"#,
         assert!(partial.pods.is_partial());
         assert_eq!(partial.pods.data().unwrap().total, 100);
         assert!(matches!(partial.events, Availability::Available { .. }));
-        assert_eq!(partial.progress(), (3, 8));
+        assert_eq!(partial.progress(), (3, 14));
         let Response::Overview(final_snapshot) = reply.response else {
             panic!("Expected overview");
         };
-        assert_eq!(final_snapshot.progress(), (8, 8));
+        assert_eq!(final_snapshot.progress(), (14, 14));
     }
 
     #[cfg(unix)]
@@ -3266,7 +3379,7 @@ esac"#,
         assert!(matches!(partial.events, Availability::Available { .. }));
         assert!(matches!(partial.live.nodes, Availability::Available { .. }));
         assert!(matches!(partial.live.pods, Availability::Available { .. }));
-        assert_eq!(partial.progress(), (7, 8));
+        assert_eq!(partial.progress(), (13, 14));
         let Response::Overview(snapshot) = reply.response else {
             panic!("Expected Overview");
         };
@@ -3285,6 +3398,83 @@ esac"#,
             && !line.contains("--namespace")
             && !line.contains("--all-namespaces")));
         assert!(!calls.contains("version -o"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overview_counts_controllers_and_storage_across_pages_and_isolates_failures() {
+        let gate = tempfile::tempdir().unwrap();
+        let calls = gate.path().join("calls");
+        let first = json!({"metadata":{"continue":"next"},"items":[
+            {"metadata":{"name":"db"},"spec":{"replicas":3},"status":{"readyReplicas":3}},
+            {"metadata":{"name":"queue"},"spec":{"replicas":3},"status":{"readyReplicas":1}}
+        ]});
+        let second =
+            json!({"items":[{"metadata":{"name":"old"},"spec":{"replicas":0},"status":{}}]});
+        let jobs = json!({"items":[{"metadata":{"name":"migrate"},"status":{"conditions":[{"type":"Failed","status":"True"}]}}]});
+        let claims = json!({"items":[{"metadata":{"name":"data"},"status":{"phase":"Pending"}}]});
+        let script = format!(
+            r#"printf '%s\n' "$*" >> '{calls}'
+            case "$*" in
+                *--raw=/apis/apps/v1/namespaces/apps/statefulsets*continue=next*) printf '%s' '{second}' ;;
+                *--raw=/apis/apps/v1/namespaces/apps/statefulsets*) printf '%s' '{first}' ;;
+                *--raw=/apis/batch/v1/namespaces/apps/jobs*) printf '%s' '{jobs}' ;;
+                *--raw=/api/v1/namespaces/apps/persistentvolumeclaims*) printf '%s' '{claims}' ;;
+                *--raw=/api/v1/persistentvolumes*) printf 'Forbidden persistentvolumes' >&2; exit 1 ;;
+                *) printf '%s' '{{"items":[]}}' ;;
+            esac"#,
+            calls = calls.display(),
+        );
+        let (_dir, mut backend) = fake_backend(&script);
+        let (sender, updates) = tokio::sync::watch::channel(None);
+        backend.overview_updates = Some(sender);
+        let reply = backend
+            .execute(Request::Overview {
+                target: Target {
+                    context: "test".into(),
+                    namespace: Some("apps".into()),
+                },
+            })
+            .unwrap();
+        let Response::Overview(snapshot) = reply.response else {
+            panic!("Expected Overview")
+        };
+        assert_eq!(
+            snapshot.statefulsets.data().unwrap(),
+            &metrics::ReplicaSummary {
+                total: 3,
+                ready: 1,
+                degraded: 1,
+                idle: 1
+            }
+        );
+        assert!(matches!(
+            snapshot.statefulsets,
+            Availability::Available { .. }
+        ));
+        assert_eq!(snapshot.daemonsets.data().unwrap().total, 0);
+        assert_eq!(snapshot.jobs.data().unwrap().failed, 1);
+        assert_eq!(snapshot.volume_claims.data().unwrap().pending, 1);
+        assert!(
+            snapshot
+                .volumes
+                .reason()
+                .unwrap()
+                .contains("Forbidden persistentvolumes")
+        );
+        assert!(matches!(
+            snapshot.deployments,
+            Availability::Available { .. }
+        ));
+        assert_eq!(snapshot.progress(), (14, 14));
+        assert!(updates.borrow().is_some());
+        let calls = std::fs::read_to_string(calls).unwrap();
+        assert!(calls.contains("--raw=/apis/apps/v1/namespaces/apps/daemonsets?"));
+        assert!(calls.contains("--raw=/apis/apps/v1/namespaces/apps/replicasets?"));
+        assert!(
+            calls.contains("--raw=/api/v1/persistentvolumes?"),
+            "PersistentVolumes are cluster-scoped and must ignore the namespace"
+        );
     }
 
     #[cfg(unix)]
@@ -3320,7 +3510,7 @@ esac"#,
         );
         assert!(matches!(snapshot.nodes, Availability::Available { .. }));
         assert!(matches!(snapshot.events, Availability::Available { .. }));
-        assert_eq!(snapshot.progress(), (8, 8));
+        assert_eq!(snapshot.progress(), (14, 14));
     }
 
     #[cfg(unix)]

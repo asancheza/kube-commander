@@ -89,7 +89,7 @@ or kubeconfig contents, and do not replace kubectl's parsing/merge behavior.
 These startup diagnostics are development changes and are not in the published
 v0.1.0 binary yet; a new release is required for installed binaries to receive them.
 
-Authentication plugins must be able to run without interactive input: sign in with your provider before opening the application. The TUI shows the query or page currently loading. Overview queries multiple sources and displays them progressively: nodes and capacity first, then Warning events, then workloads. Events publish each page's latest-20 sample without waiting for the complete list; a later failure preserves that sample as partial. Pending panels animate; progress counts completed sources, including errors, rather than estimating a download percentage. Incomplete inventory counts are labeled `PARTIAL` and increase with each page; they do not represent cluster totals until loading finishes. This can take longer than listing nodes alone, especially with SSO. During a read, `1`-`9`, `Tab`, `c`, and `n` cancel the previous query and honor the requested navigation instead of ignoring the keys. If you press several, only the latest request is retained. Mutations are not interrupted. `Esc` cancels a read; an in-flight Prometheus HTTP request may take up to 8 s to finish. This shortcut does not cancel mutations.
+Authentication plugins must be able to run without interactive input: sign in with your provider before opening the application. The TUI shows the query or page currently loading. Overview queries multiple sources and displays them progressively: nodes and capacity first, then Warning events, then workloads, controllers, and storage. Events publish each page's latest-20 sample without waiting for the complete list; a later failure preserves that sample as partial. Pending panels animate; progress counts completed sources, including errors, rather than estimating a download percentage. Incomplete inventory counts are labeled `PARTIAL` and increase with each page; they do not represent cluster totals until loading finishes. This can take longer than listing nodes alone, especially with SSO. During a read, `1`-`9`, `Tab`, `c`, and `n` cancel the previous query and honor the requested navigation instead of ignoring the keys. If you press several, only the latest request is retained. Mutations are not interrupted. `Esc` cancels a read; an in-flight Prometheus HTTP request may take up to 8 s to finish. This shortcut does not cancel mutations.
 
 ## Project website
 
@@ -133,7 +133,7 @@ Missing default configuration files are optional; a missing explicitly supplied 
 
 | View | Inspection and actions |
 |---|---|
-| Overview (home) | Cluster name/API server version, node/workload health, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
+| Overview (home) | Cluster name/API server version, node/workload health (Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs), PVC/PV binding, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
 | Nodes | Readiness, version, cordoned state, readable details, JSON, SSH, cordon, uncordon, and drain |
 | Pods | Namespace, status, readiness, restarts, JSON, container logs, shells and localhost port-forwards |
 | Deployments | Ready/updated replicas, rollout status, JSON, rollout restart, and guarded replica scaling |

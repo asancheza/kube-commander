@@ -125,9 +125,14 @@ The backend publishes a snapshot after each source, in this order:
 3. Warning events, publishing a latest-20 sample after each page.
 4. Pod summary.
 5. Deployment summary.
-6. Pod metrics.
-7. Cluster name from the selected, minified kubeconfig context.
-8. Kubernetes API server `gitVersion` from the selected context's `/version`.
+6. StatefulSet, DaemonSet and ReplicaSet readiness: ready, degraded (fewer ready than desired) or idle (zero desired).
+7. Job outcomes: active, complete, failed or suspended.
+8. PersistentVolumeClaim phases in the selected scope, then PersistentVolume phases cluster-wide.
+9. Pod metrics.
+10. Cluster name from the selected, minified kubeconfig context.
+11. Kubernetes API server `gitVersion` from the selected context's `/version`.
+
+Steps 6–8 are six separate sources, each paged with running `Partial` counts. One that fails, for example a namespace-scoped user who cannot list cluster-scoped PersistentVolumes, is marked `Unavailable` on its own card and does not stop the others.
 
 Reads are sequential; the improvement is publishing results per source, not launching all queries simultaneously. Nodes and CPU/RAM are prioritized so large workload lists do not hide basic information.
 
