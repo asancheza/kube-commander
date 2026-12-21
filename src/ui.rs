@@ -2371,21 +2371,38 @@ fn draw_log_stream(frame: &mut Frame, viewer: &crate::logstream::Viewer, area: R
     chips.push(Span::styled("c/C switch", Style::default().fg(MUTED)));
     frame.render_widget(Paragraph::new(Line::from(chips)), parts[0]);
 
-    let field = |label: &str, value: &str, editing: bool| {
+    // Each field names the key that opens it. While typing, the field is a
+    // wide highlighted box, so it is clear where the keys go.
+    let field = |key: &str, label: &str, value: &str, editing: bool| {
         let style = if editing {
-            Style::default().fg(BG).bg(ACCENT)
+            Style::default()
+                .fg(BG)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
         } else if value.is_empty() {
             Style::default().fg(MUTED)
         } else {
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
         };
         let text = match (value.is_empty(), editing) {
-            (_, true) => format!("{value}▏"),
+            (_, true) => format!(
+                "{value}▏{}",
+                " ".repeat(24usize.saturating_sub(value.chars().count()))
+            ),
             (true, false) => "none".into(),
             (false, false) => value.to_owned(),
         };
+        let label_style = if editing {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
         [
-            Span::styled(format!(" {label} "), Style::default().fg(MUTED)),
+            Span::styled(
+                format!(" {key} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{label} "), label_style),
             Span::styled(format!(" {text} "), style),
         ]
     };
@@ -2396,12 +2413,14 @@ fn draw_log_stream(frame: &mut Frame, viewer: &crate::logstream::Viewer, area: R
         .count();
     let mut query = Vec::new();
     query.extend(field(
+        "f",
         "Filter",
         &viewer.query.filter,
         viewer.editing == Some(Field::Filter),
     ));
     query.push(Span::raw("   "));
     query.extend(field(
+        "/",
         "Search",
         &viewer.query.search,
         viewer.editing == Some(Field::Search),
