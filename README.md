@@ -135,7 +135,7 @@ Missing default configuration files are optional; a missing explicitly supplied 
 |---|---|
 | Overview (home) | Cluster name/API server version, node/workload health, CPU/RAM usage against allocatable capacity, Warning events, and detected component hints |
 | Nodes | Readiness, version, cordoned state, readable details, JSON, SSH, cordon, uncordon, and drain |
-| Pods | Namespace, status, readiness, restarts, JSON, container logs, shells and localhost port-forwards |
+| Pods | Namespace, status, readiness, restarts, JSON, live container logs (container choice, filter, search, pause/resume, bounded buffer), shells and localhost port-forwards |
 | Deployments | Ready/updated replicas, rollout status, JSON, rollout restart, and guarded replica scaling |
 | Namespaces | Listing, status, and namespace selection |
 | Metrics | CPU/RAM by node, namespace, and pod; Prometheus history and a Grafana link |
@@ -174,6 +174,7 @@ kube-commander events --context staging -n payments --event-type Warning --reaso
 kube-commander rbac --context staging --subject-kind User --subject alice --groups developers,oncall
 kube-commander rbac --context staging --subject-kind ServiceAccount --subject default --subject-namespace payments
 kube-commander logs gateway --context staging -n payments
+kube-commander logs gateway --context staging -n payments --follow --container api --grep 'error !health'
 kube-commander network --demo --output json
 kube-commander explorer --help
 kube-commander scale --help
@@ -336,7 +337,7 @@ The new default and Linear palettes are source changes, not part of the publishe
 
 Press **Ctrl+L** outside terminal/form/filter input to toggle a compact command log below the main area. Each view retains the latest 100 application command attempts in memory, including while the panel is hidden. It shows a UTC timestamp, elapsed duration, a command preview, and `RUN`, `OK`, `ERROR`, `CANCEL`, `TIMEOUT`, or `STOPPED`. The panel follows the newest entries; it is not a persistent audit log. Backend `kubectl`, Git, and `gh` invocations and managed terminal sessions are covered. Known sensitive arguments, mutation payloads, commit/PR text, URLs, and pagination query values are redacted; SSH route/remote-command arguments and local-shell input are omitted. Output, environment values, credential-plugin internals, external editors/browser launches, and Prometheus HTTP requests are not logged. Arbitrary names/paths can still appear in previews; review before sharing. Ctrl+L retains its normal shell behavior with terminal focus.
 
-**Container logs (`l`)** are a snapshot, not a stream: up to 300 lines per container, with timestamps and prefixes. At most 256 KiB is requested per container; a response is limited to 4 MiB of output. Resource lists use real Kubernetes pagination with `continue` tokens: they start at 100 resources per page and reduce that size if a page exceeds 4 MiB. The complete list can exceed 4 MiB, up to 128 MiB / 100,000 resources. `managedFields` are omitted, as in a normal kubectl listing. An oversized individual response or an expired token is shown as an error. Rows already received by the TUI are retained and labeled `PARTIAL`, never presented as a complete list.
+**Container logs (`l`)** on a Pod are a live stream: the last 200 lines, then new lines as kubectl follows. The viewer keeps at most 5,000 lines and 2 MiB, drops the oldest lines first and says how many it dropped; a line longer than 4 KiB is cut and marked. Job logs and `kube-commander logs <pod>` without `--follow`, `--container`, `--tail` or `--grep` are a snapshot: up to 300 lines per container, at most 256 KiB requested per container, and at most 4 MiB of output. Resource lists use real Kubernetes pagination with `continue` tokens: they start at 100 resources per page and reduce that size if a page exceeds 4 MiB. The complete list can exceed 4 MiB, up to 128 MiB / 100,000 resources. `managedFields` are omitted, as in a normal kubectl listing. An oversized individual response or an expired token is shown as an error. Rows already received by the TUI are retained and labeled `PARTIAL`, never presented as a complete list.
 
 ## Live metrics and history
 
@@ -406,7 +407,7 @@ If Prometheus requires authentication, provide the bearer token through `KUBE_CO
 | `F9` | List sessions and their states; Enter focuses, Delete stops/closes |
 | `Ctrl+PgUp` / `Ctrl+PgDn` with terminal focus | Previous / next terminal tab |
 | `Ctrl+]` with terminal focus | Stop/close the current local/SSH/exec/forward tab (`Ctrl+C` interrupts its process) |
-| `l` | Pod logs; in Explorer's Jobs list, logs from one kubectl-selected Job Pod |
+| `l` | Live Pod logs: `c`/`C` container, `f` filter, `/` search, `n`/`N` match, Space pause/resume, `w` wrap, `t` timestamps, `r` reconnect. In Explorer's Jobs list, a log snapshot from one kubectl-selected Job Pod |
 | `Shift+R` | Deployment rollout restart |
 | `r` / `F5` | Refresh |
 | `PgUp` / `PgDn` | Scroll the inspector / open text viewer |

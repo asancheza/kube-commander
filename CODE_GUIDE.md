@@ -48,6 +48,7 @@ The local/SSH terminal is a separate execution path. Commands typed there do not
 | [`src/relations.rs`](src/relations.rs) | Build on-demand relationship reports from UID ownership, assignment, binding, and explicitly labelled associations. |
 | [`src/network.rs`](src/network.rs) | Discover supported network API families, combine scoped inventories, and summarize configured hostnames and component evidence. |
 | [`src/repos.rs`](src/repos.rs) | Discover local repositories, validate file boundaries, and execute explicitly confirmed file/Git/PR actions. |
+| [`src/logstream.rs`](src/logstream.rs) | Run live `kubectl logs --follow` streams into a bounded buffer, and hold the filter/search/pause state of the log viewer. |
 | [`src/sessions.rs`](src/sessions.rs) | Validate exec/port-forward/utility-pod forms, verify existing targets, and construct directly executed kubectl arguments. |
 | [`src/operations.rs`](src/operations.rs) | Review and build guarded Deployment scale and CronJob suspend/trigger operations. |
 | [`src/quota.rs`](src/quota.rs) | Validate quota limits, generate reviews, and implement the structured TUI quota editor. |
@@ -185,6 +186,10 @@ On Unix, closing a session stops its managed child and foreground process groups
 Automatic refresh pauses while the console has focus. Returning to resources or closing a session invalidates cached views and requests fresh data. Shell commands themselves have full local/remote user permissions and bypass built-in mutation confirmations. Local AWS/Azure commands use their independently configured CLI credentials. Terminals are TUI-only, excluded from HTTP request deserialization, and disabled in demo mode.
 
 `sessions::Editor` captures a container/shell choice, pod/Service TCP forwarding target, or new utility-pod configuration. An internal `PrepareSession` request validates the plan; exec/forward plans also re-read the exact existing resource before the interactive process starts. Utility plans do not read a nonexistent Pod or create anything during preparation. Exec verifies the selected pod UID and current container state. The PTY runs kubectl directly with explicit context/namespace and optional kubeconfig arguments; it does not interpolate shell commands. Forwards bind only `127.0.0.1`; Service ports are checked against TCP `spec.ports[].port`. A bounded output tail recognizes kubectl's local-listener message without claiming upstream application health. Stopping the local exec process is not proof that arbitrary remote descendants have exited.
+
+### Live container logs
+
+`logstream::Spec` validates the Pod, container and tail, and builds the kubectl arguments. `Stream::start` runs kubectl directly with threads for stdout, stderr and the exit status; it does not go through the backend worker. The stdout thread pushes each line into a shared `Buffer`, which drops the oldest lines past 5,000 lines or 2 MiB. `Stream::demo` produces synthetic lines with no process. `Viewer` is the TUI state: the selected container, `Query` (filter and search), pause position, scroll and match. `app.rs` routes keys to it in `log_key`, and `ui.rs` draws it in `draw_log_stream`. The web (`local.rs`) and the CLI (`commands.rs`) read the same `Buffer` with `since(seq, limit)`, so all three share one set of limits.
 
 ### Custom links and browser worker
 

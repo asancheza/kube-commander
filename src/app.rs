@@ -40,6 +40,8 @@ pub struct Form {
 
 pub enum Modal {
     Form(Form),
+    /// Live, followed container logs. Dropping it stops kubectl.
+    LogStream(Box<crate::logstream::Viewer>),
     Themes {
         selected: usize,
         original: crate::theme::Theme,
@@ -213,6 +215,9 @@ pub struct App {
     pub filter: String,
     pub filtering: bool,
     pub modal: Option<Modal>,
+    /// A dialog that a reply brought while the live log viewer was open;
+    /// it is shown when the viewer closes.
+    held_modal: Option<Modal>,
     pub busy: bool,
     pub cancelling: bool,
     pub mutating: bool,
@@ -566,6 +571,7 @@ impl App {
             filter: String::new(),
             filtering: false,
             modal: None,
+            held_modal: None,
             busy: false,
             cancelling: false,
             mutating: false,
@@ -887,7 +893,26 @@ impl App {
         }
     }
 
+    /// The live log viewer opens without waiting for the worker, so a reply
+    /// can arrive while it is open. Keep the viewer, and hold any dialog the
+    /// reply brings until the viewer closes.
     fn complete(&mut self, result: Result<Reply>) {
+        let viewer = match self.modal.take() {
+            Some(Modal::LogStream(viewer)) => Some(viewer),
+            other => {
+                self.modal = other;
+                None
+            }
+        };
+        self.complete_reply(result);
+        if let Some(viewer) = viewer
+            && let Some(modal) = self.modal.replace(Modal::LogStream(viewer))
+        {
+            self.held_modal = Some(modal);
+        }
+    }
+
+    fn complete_reply(&mut self, result: Result<Reply>) {
         self.busy = false;
         self.preserving_rows = false;
         self.mutating = false;
@@ -1602,9 +1627,36 @@ impl App {
     }
 
     fn logs(&mut self) {
+        if let Some(resource) = self.current().cloned()
+            && resource.raw["kind"] == "Pod"
+        {
+            // A live stream runs beside the request worker, so it needs no idle worker.
+            match crate::logstream::Viewer::open(
+                &self.target,
+                resource,
+                self.demo,
+                self.kubeconfig.clone(),
+                self.command_log.clone(),
+            ) {
+                Ok(viewer) => {
+                    self.modal = Some(Modal::LogStream(Box::new(viewer)));
+                    self.status =
+                        "Live logs · Space pause · f filter · / search · c container · Esc close"
+                            .into();
+                }
+                Err(error) => {
+                    self.modal = Some(Modal::Text {
+                        title: "Live logs unavailable".into(),
+                        body: format!("{error:#}"),
+                        scroll: 0,
+                    });
+                }
+            }
+            return;
+        }
         if !self.busy
             && let Some(resource) = self.current().cloned()
-            && matches!(resource.raw["kind"].as_str(), Some("Pod" | "Job"))
+            && matches!(resource.raw["kind"].as_str(), Some("Job"))
         {
             let request = if resource.raw["kind"] == "Job" {
                 Request::JobLogs {
@@ -2199,7 +2251,7 @@ impl App {
                 )))
                 .collect(),
             Kind::Pods => vec![
-                ("View pod logs".into(), QuickAction::Logs),
+                ("Live pod logs".into(), QuickAction::Logs),
                 ("Open container shell".into(), QuickAction::Exec),
                 ("Port-forward pod / Service".into(), QuickAction::Forward),
                 (
@@ -2832,10 +2884,82 @@ impl App {
         }
     }
 
+    /// Keys of the live log viewer. Returns `false` to close it.
+    fn log_key(&mut self, viewer: &mut crate::logstream::Viewer, key: KeyEvent) -> bool {
+        use crate::logstream::Field;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(field) = viewer.editing {
+            let text = match field {
+                Field::Filter => &mut viewer.query.filter,
+                Field::Search => &mut viewer.query.search,
+            };
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Tab => viewer.editing = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char('u') if ctrl => text.clear(),
+                KeyCode::Char(ch) if !ctrl && text.chars().count() < 200 => text.push(ch),
+                _ => {}
+            }
+            match field {
+                Field::Filter => viewer.scroll = 0,
+                Field::Search => viewer.hit = None,
+            }
+            return true;
+        }
+        const PAGE: usize = 15;
+        let mut restart = None;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return false,
+            KeyCode::Char(' ') | KeyCode::Char('p') => viewer.toggle_pause(),
+            KeyCode::Char('f') => viewer.editing = Some(Field::Filter),
+            KeyCode::Char('/') => viewer.editing = Some(Field::Search),
+            KeyCode::Char('x') => {
+                viewer.query = crate::logstream::Query::default();
+                viewer.hit = None;
+                viewer.scroll = 0;
+            }
+            KeyCode::Char(code @ ('n' | 'N')) => {
+                let lines = viewer.visible().lines;
+                match viewer.jump(&lines, code == 'N') {
+                    // Keep a few newer lines below the match for context.
+                    Some(index) => viewer.scroll = (lines.len() - 1 - index).saturating_sub(3),
+                    None => self.status = "No shown line matches the search".into(),
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => viewer.scroll_up(1),
+            KeyCode::Down | KeyCode::Char('j') => viewer.scroll_down(1),
+            KeyCode::PageUp => viewer.scroll_up(PAGE),
+            KeyCode::PageDown => viewer.scroll_down(PAGE),
+            KeyCode::Home | KeyCode::Char('g') => viewer.scroll_up(usize::MAX),
+            KeyCode::End | KeyCode::Char('G') => viewer.resume(),
+            KeyCode::Char('w') => viewer.wrap = !viewer.wrap,
+            KeyCode::Char('t') => viewer.timestamps = !viewer.timestamps,
+            KeyCode::Char('c') => restart = Some(viewer.cycle_container(false)),
+            KeyCode::Char('C') => restart = Some(viewer.cycle_container(true)),
+            KeyCode::Char('r') => restart = Some(viewer.reconnect()),
+            _ => {}
+        }
+        if let Some(Err(error)) = restart {
+            self.status = format!("Cannot restart live logs: {error:#}");
+        }
+        true
+    }
+
     fn modal_key(&mut self, key: KeyEvent) {
         let Some(mut modal) = self.modal.take() else {
             return;
         };
+        if let Modal::LogStream(viewer) = &mut modal {
+            if self.log_key(viewer, key) {
+                self.modal = Some(modal);
+            } else {
+                self.status = "Live logs closed · kubectl stopped".into();
+                self.modal = self.held_modal.take();
+            }
+            return;
+        }
         if key.code == KeyCode::Esc {
             if let Modal::Themes { original, .. } = modal {
                 self.theme = original;
@@ -2843,6 +2967,8 @@ impl App {
             return;
         }
         match &mut modal {
+            // Handled by log_key above.
+            Modal::LogStream(_) => {}
             Modal::Form(form) => {
                 if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
                     match self.apply_form(form) {
@@ -3534,7 +3660,7 @@ CLUSTER
 ACTIONS
   Space / F2       Actions for selected resource
   x / u / d        Cordon / uncordon / drain node
-  l                Pod/Job logs snapshot (Job: one kubectl-selected Pod)
+  l                Live pod logs (container, filter, search, pause) / Job log snapshot
   R                Restart deployment
   Space (Deploy)   Includes guarded replica scaling (autoscalers/GitOps may override)
   Space (CronJob)  Suspend/resume scheduling or create a Job, with confirmation
@@ -4307,7 +4433,53 @@ mod tests {
         );
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('l'));
-        assert!(matches!(app.modal, Some(Modal::Text { .. })));
+        let Some(Modal::LogStream(viewer)) = &app.modal else {
+            panic!("l opens the live log viewer");
+        };
+        assert_eq!(viewer.stream.spec.namespace, "payments");
+        press(&mut app, KeyCode::Char('f'));
+        for ch in "error".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Esc);
+        let Some(Modal::LogStream(viewer)) = &app.modal else {
+            panic!("Esc while typing a filter keeps the viewer open");
+        };
+        assert_eq!(
+            (viewer.query.filter.as_str(), viewer.editing),
+            ("error", None)
+        );
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(&app.modal, Some(Modal::LogStream(viewer)) if viewer.paused.is_some()));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        assert!(app.status.contains("kubectl stopped"));
+    }
+
+    #[test]
+    fn a_reply_arriving_during_live_logs_keeps_the_viewer_and_shows_its_dialog_after() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char(' '));
+        // A read that was in flight when the viewer opened now fails.
+        app.busy = true;
+        app.complete(Err(anyhow::anyhow!("connection refused")));
+        assert!(
+            matches!(&app.modal, Some(Modal::LogStream(viewer)) if viewer.paused.is_some()),
+            "the viewer and its pause stay"
+        );
+        assert!(!app.busy);
+        assert!(app.status.contains("Request failed"));
+        press(&mut app, KeyCode::Esc);
+        assert!(
+            matches!(&app.modal, Some(Modal::Text { title, body, .. })
+                if title == "Request failed" && body.contains("connection refused")),
+            "the held dialog shows once the viewer closes"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
     }
 
     #[test]

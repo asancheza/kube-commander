@@ -2010,7 +2010,7 @@ fn validate_namespace(namespace: &str) -> Result<()> {
     Ok(())
 }
 
-fn stop_child(child: &mut std::process::Child) {
+pub(crate) fn stop_child(child: &mut std::process::Child) {
     // Credential plugins can inherit pipes; stop the whole command group on timeout.
     #[cfg(unix)]
     {

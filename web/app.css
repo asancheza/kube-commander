@@ -401,3 +401,32 @@ dialog input { width: 100%; padding: 10px; font: 12px var(--mono); }
   #resource-type { max-width: 86vw; }
   .session-toolbar .button { white-space: normal; }
 }
+
+/* Live logs */
+.log-dialog { width: min(1240px, 96vw); }
+.log-controls { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(180px, 2fr) minmax(180px, 2fr) auto; gap: 12px; align-items: end; margin-top: 16px; }
+.log-controls label { margin: 0; }
+.log-controls select, .log-controls input { width: 100%; }
+.log-search-nav { display: flex; align-items: center; gap: 6px; padding-bottom: 2px; }
+.log-search-nav span { min-width: 92px; color: var(--muted); font-size: 11px; text-align: center; }
+.log-help { margin: 8px 0 0; }
+.log-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin: 10px 0; }
+.log-toolbar label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.log-toolbar label input { width: auto; }
+#log-status { color: var(--muted); font-size: 11px; }
+#log-status.live { color: var(--accent); }
+#log-status.attention { color: var(--amber); }
+.log-body { height: 58vh; max-height: 58vh; }
+.log-body.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-line { display: block; min-height: 1.8em; }
+.log-line.error { color: var(--amber); }
+.log-line.current { background: var(--accent-bg); box-shadow: inset 2px 0 var(--accent); }
+.log-container { color: var(--accent); }
+.log-cut, .log-empty { color: var(--muted); }
+.log-body mark { border-radius: 2px; background: var(--amber); color: var(--bg); }
+@media (max-width: 760px) {
+  .log-dialog { padding: 18px; }
+  .log-controls { grid-template-columns: 1fr; gap: 8px; }
+  .log-help { display: none; }
+  .log-body { height: 38vh; max-height: 38vh; }
+}

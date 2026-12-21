@@ -61,6 +61,31 @@ impl ResourceKind {
 }
 
 #[derive(Args)]
+pub struct LogArgs {
+    /// Pod name, or namespace/name
+    name: String,
+    /// Keep the stream open and print new lines until Ctrl+C or the container stops
+    #[arg(long, short = 'f')]
+    follow: bool,
+    /// One container; without it every container is read and each line is prefixed
+    #[arg(long, short = 'c')]
+    container: Option<String>,
+    /// Lines of history before new output (0-5000; default 200)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=5000))]
+    tail: Option<u32>,
+    /// Print only matching lines: space-separated terms that must all match; !term hides lines (ASCII case ignored)
+    #[arg(long)]
+    grep: Option<String>,
+}
+
+impl LogArgs {
+    /// Without these options the command keeps the original snapshot output.
+    fn streams(&self) -> bool {
+        self.follow || self.container.is_some() || self.tail.is_some() || self.grep.is_some()
+    }
+}
+
+#[derive(Args)]
 pub struct EventArgs {
     #[arg(long)]
     event_type: Option<String>,
@@ -349,8 +374,8 @@ pub enum Command {
     Events(EventArgs),
     /// Trace RBAC bindings and roles; not a full authorization decision
     Rbac(SubjectArgs),
-    /// Bounded pod log snapshot
-    Logs { name: String },
+    /// Pod logs: a bounded snapshot, or a live stream with --follow
+    Logs(LogArgs),
     /// Namespace-scoped network inventory and discovery warnings
     Network,
     /// Discover APIs and query explicit built-in or custom resource types
@@ -470,6 +495,178 @@ pub struct Options {
     pub links: crate::links::Config,
 }
 
+fn find_pod(
+    name: &str,
+    target: &Target,
+    execute: &dyn Fn(Request) -> Result<backend::Reply>,
+) -> Result<crate::model::Resource> {
+    let reply = execute(Request::Fetch {
+        target: target.clone(),
+        kind: Kind::Pods,
+    })?;
+    let Response::Rows(rows) = reply.response else {
+        bail!("No pod list returned")
+    };
+    let mut found = rows
+        .into_iter()
+        .filter(|row| row.name == name || row.identity() == name);
+    let row = found
+        .next()
+        .context("Pod not found in the selected scope")?;
+    ensure!(
+        found.next().is_none(),
+        "Pod name is ambiguous; specify --namespace"
+    );
+    Ok(row)
+}
+
+/// Prints a log stream as it arrives: text lines, or one JSON object per line
+/// with `--output json`. Ctrl+C stops kubectl and ends the command normally.
+fn stream_logs(
+    args: &LogArgs,
+    target: &Target,
+    pod: crate::model::Resource,
+    options: &Options,
+) -> Result<()> {
+    use crate::logstream::{DEFAULT_TAIL, Query, Spec, Stream};
+    let mut spec = Spec::for_pod(
+        target,
+        &pod,
+        args.container.clone(),
+        args.tail.unwrap_or(DEFAULT_TAIL),
+    )?;
+    spec.follow = args.follow;
+    let stream = if options.demo {
+        let names = crate::logstream::containers(&pod.raw)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        Stream::demo(spec, names)
+    } else {
+        Stream::start(
+            spec,
+            std::ffi::OsStr::new("kubectl"),
+            options.kubeconfig.as_deref(),
+            &crate::command_log::Log::default(),
+        )?
+    };
+    let interrupted = Arc::new(AtomicBool::new(false));
+    if args.follow {
+        let flag = interrupted.clone();
+        std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(async {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+    }
+    let query = Query {
+        filter: args.grep.clone().unwrap_or_default(),
+        search: String::new(),
+    };
+    let printed = print_stream(
+        &stream,
+        &query,
+        options.output,
+        &interrupted,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    )?;
+    match printed {
+        Printed::Done => Ok(()),
+        Printed::Closed => {
+            stream.close();
+            Ok(())
+        }
+        Printed::Failed(error) => {
+            // On Windows Ctrl+C reaches kubectl too, and it can exit before
+            // the signal reaches this process: that is not a failure.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            Err(anyhow::anyhow!(error)).context(format!("Live logs for {} failed", pod.identity()))
+        }
+    }
+}
+
+/// How printing a log stream ended.
+#[derive(Debug, PartialEq)]
+enum Printed {
+    /// The stream ended and every line was printed.
+    Done,
+    /// Ctrl+C, or the reader of the output went away (for example `| head`).
+    Closed,
+    /// kubectl failed; the text is its last error line.
+    Failed(String),
+}
+
+/// Prints the stream's lines that `query` keeps until the stream ends, the
+/// output closes or `interrupted` is set. Warns on `errors` when the buffer
+/// dropped lines before they could be printed.
+fn print_stream(
+    stream: &crate::logstream::Stream,
+    query: &crate::logstream::Query,
+    output: Output,
+    interrupted: &AtomicBool,
+    out: &mut dyn std::io::Write,
+    errors: &mut dyn std::io::Write,
+) -> Result<Printed> {
+    use crate::logstream::{POLL_LIMIT, Status};
+    let mut last = 0;
+    loop {
+        let (lines, more, status) = {
+            let state = stream.state();
+            let (lines, more) = state.buffer.since(last, POLL_LIMIT);
+            (lines, more, state.status.clone())
+        };
+        let dropped = lines
+            .first()
+            .map_or(0, |line| line.seq.saturating_sub(last + 1));
+        if dropped > 0 {
+            let _ = writeln!(
+                errors,
+                "kube-commander: {dropped} lines were dropped before they could be printed"
+            );
+        }
+        for line in &lines {
+            last = line.seq;
+            if !query.keeps(line) {
+                continue;
+            }
+            let written = match output {
+                Output::Json => writeln!(out, "{}", serde_json::to_string(line)?),
+                Output::Table => match &line.container {
+                    Some(container) => writeln!(out, "[{container}] {}", line.text),
+                    None => writeln!(out, "{}", line.text),
+                },
+            };
+            if written.is_err() {
+                return Ok(Printed::Closed);
+            }
+        }
+        let _ = out.flush();
+        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Printed::Closed);
+        }
+        if !more && !status.running() {
+            return Ok(match status {
+                Status::Failed(error) => Printed::Failed(error),
+                _ => Printed::Done,
+            });
+        }
+        if !more {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+}
+
 pub fn print_value(value: &Value, output: Output, view: Option<&crate::views::View>) -> Result<()> {
     if matches!(output, Output::Table)
         && let Some(rows) = value.get("rows").and_then(Value::as_array)
@@ -549,6 +746,12 @@ pub fn run(command: Command, options: Options) -> Result<()> {
             backend.execute(request)
         }
     };
+    if let Command::Logs(args) = &command
+        && args.streams()
+    {
+        let pod = find_pod(&args.name, &target, &execute)?;
+        return stream_logs(args, &target, pod, &options);
+    }
     if !matches!(
         &command,
         Command::Get { .. }
@@ -556,7 +759,7 @@ pub fn run(command: Command, options: Options) -> Result<()> {
             | Command::Metrics { .. }
             | Command::Events(_)
             | Command::Rbac(_)
-            | Command::Logs { .. }
+            | Command::Logs(_)
             | Command::Diagnostics { .. }
             | Command::Info
             | Command::Benchmark { .. }
@@ -629,34 +832,15 @@ pub fn run(command: Command, options: Options) -> Result<()> {
             None,
             None,
         ),
-        Command::Logs { name } => {
-            let reply = execute(Request::Fetch {
+        Command::Logs(args) => (
+            Request::Logs {
                 target: target.clone(),
-                kind: Kind::Pods,
-            })?;
-            let Response::Rows(rows) = reply.response else {
-                bail!("No pod list returned")
-            };
-            let mut found = rows
-                .into_iter()
-                .filter(|row| row.name == name || row.identity() == name);
-            let row = found
-                .next()
-                .context("Pod not found in the selected scope")?;
-            ensure!(
-                found.next().is_none(),
-                "Pod name is ambiguous; specify --namespace"
-            );
-            (
-                Request::Logs {
-                    target: target.clone(),
-                    resource: row,
-                },
-                None,
-                None,
-                None,
-            )
-        }
+                resource: find_pod(&args.name, &target, &execute)?,
+            },
+            None,
+            None,
+            None,
+        ),
         Command::Diagnostics {
             select,
             file,
@@ -1730,6 +1914,140 @@ mod tests {
     struct TestCli {
         #[command(subcommand)]
         command: Command,
+    }
+
+    fn log_args(arguments: &[&str]) -> LogArgs {
+        let mut all = vec!["test", "logs"];
+        all.extend_from_slice(arguments);
+        match TestCli::try_parse_from(all).unwrap().command {
+            Command::Logs(args) => args,
+            _ => unreachable!(),
+        }
+    }
+
+    fn log_pod() -> crate::model::Resource {
+        crate::model::Resource {
+            name: "api-7d9f".into(),
+            namespace: Some("payments".into()),
+            uid: "u1".into(),
+            status: "Running".into(),
+            summary: String::new(),
+            raw: serde_json::json!({"kind":"Pod","metadata":{"name":"api-7d9f","namespace":"payments"},
+                "spec":{"containers":[{"name":"api"},{"name":"proxy"}]}}),
+        }
+    }
+
+    fn finished_logs(
+        lines: &[&str],
+        max_lines: usize,
+        status: crate::logstream::Status,
+    ) -> crate::logstream::Stream {
+        let mut buffer = crate::logstream::Buffer::with_limits(max_lines, 1 << 20);
+        for line in lines {
+            buffer.push(line, false);
+        }
+        let target = Target {
+            context: "staging".into(),
+            namespace: None,
+        };
+        let spec = crate::logstream::Spec::for_pod(&target, &log_pod(), None, 10).unwrap();
+        crate::logstream::Stream::finished(spec, buffer, status)
+    }
+
+    fn print(
+        stream: &crate::logstream::Stream,
+        filter: &str,
+        output: Output,
+        interrupted: bool,
+    ) -> (Printed, String, String) {
+        let query = crate::logstream::Query {
+            filter: filter.into(),
+            search: String::new(),
+        };
+        let (mut out, mut errors) = (Vec::new(), Vec::new());
+        let printed = print_stream(
+            stream,
+            &query,
+            output,
+            &AtomicBool::new(interrupted),
+            &mut out,
+            &mut errors,
+        )
+        .unwrap();
+        (
+            printed,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
+    }
+
+    const LOG_LINES: [&str; 4] = [
+        "[pod/api-7d9f/api] 2026-12-14T10:00:00Z GET /health 200",
+        "[pod/api-7d9f/api] 2026-12-14T10:00:01Z ERROR payment declined",
+        "[pod/api-7d9f/proxy] 2026-12-14T10:00:02Z upstream error, retrying",
+        "[pod/api-7d9f/api] 2026-12-14T10:00:03Z GET /orders 200",
+    ];
+
+    #[test]
+    fn log_options_switch_from_the_snapshot_to_the_stream() {
+        assert!(!log_args(&["gateway"]).streams());
+        for extra in [
+            &["-f"][..],
+            &["--container", "api"],
+            &["--tail", "5"],
+            &["--grep", "error"],
+        ] {
+            let mut arguments = vec!["gateway"];
+            arguments.extend_from_slice(extra);
+            assert!(log_args(&arguments).streams(), "{extra:?}");
+        }
+        assert!(TestCli::try_parse_from(["test", "logs", "gateway", "--tail", "5001"]).is_err());
+    }
+
+    #[test]
+    fn printed_logs_are_filtered_prefixed_and_one_json_object_per_line() {
+        let stream = finished_logs(&LOG_LINES, 100, crate::logstream::Status::Ended);
+        let (printed, out, errors) = print(&stream, "error !payment", Output::Table, false);
+        assert_eq!(printed, Printed::Done);
+        assert_eq!(
+            out,
+            "[proxy] 2026-12-14T10:00:02Z upstream error, retrying\n"
+        );
+        assert!(errors.is_empty());
+
+        let (_, out, _) = print(&stream, "", Output::Json, false);
+        let lines = out
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1]["seq"], 2);
+        assert_eq!(lines[2]["container"], "proxy");
+        assert_eq!(lines[3]["text"], "2026-12-14T10:00:03Z GET /orders 200");
+    }
+
+    #[test]
+    fn printed_logs_warn_about_dropped_lines_and_report_failure_or_interrupt() {
+        let stream = finished_logs(
+            &LOG_LINES,
+            2,
+            crate::logstream::Status::Failed("pods \"api-7d9f\" not found".into()),
+        );
+        let (printed, out, errors) = print(&stream, "", Output::Table, false);
+        assert_eq!(
+            printed,
+            Printed::Failed("pods \"api-7d9f\" not found".into())
+        );
+        assert_eq!(out.lines().count(), 2);
+        assert_eq!(
+            errors,
+            "kube-commander: 2 lines were dropped before they could be printed\n"
+        );
+
+        let live = finished_logs(&LOG_LINES, 100, crate::logstream::Status::Live);
+        let (printed, out, _) = print(&live, "", Output::Table, true);
+        assert_eq!(printed, Printed::Closed);
+        assert_eq!(out.lines().count(), 4);
     }
 
     fn options() -> Options {
