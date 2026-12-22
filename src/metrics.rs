@@ -114,6 +114,90 @@ pub struct DeploymentSummary {
     pub progressing: usize,
 }
 
+/// Adds the counters of one page of a paged list to the running summary.
+macro_rules! absorb {
+    ($summary:ty { $($field:ident),+ }) => {
+        impl $summary {
+            pub fn absorb(&mut self, page: &Self) {
+                $(self.$field += page.$field;)+
+            }
+        }
+    };
+}
+
+/// Readiness of pod controllers (StatefulSets, DaemonSets, ReplicaSets).
+/// Every object lands in exactly one of `ready`, `degraded` or `idle`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ReplicaSummary {
+    pub total: usize,
+    /// All desired replicas are ready.
+    pub ready: usize,
+    /// Fewer replicas are ready than desired.
+    pub degraded: usize,
+    /// Desired replicas is zero: scaled down, an old ReplicaSet kept for
+    /// rollback, or a DaemonSet that matches no node.
+    pub idle: usize,
+}
+absorb!(ReplicaSummary {
+    total,
+    ready,
+    degraded,
+    idle
+});
+
+/// Job outcomes. Every Job lands in exactly one of the four states.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct JobSummary {
+    pub total: usize,
+    /// Neither complete nor failed, and not suspended.
+    pub active: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub suspended: usize,
+}
+absorb!(JobSummary {
+    total,
+    active,
+    succeeded,
+    failed,
+    suspended
+});
+
+/// PersistentVolumeClaim phases.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ClaimSummary {
+    pub total: usize,
+    pub bound: usize,
+    pub pending: usize,
+    pub lost: usize,
+}
+absorb!(ClaimSummary {
+    total,
+    bound,
+    pending,
+    lost
+});
+
+/// PersistentVolume phases.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct VolumeSummary {
+    pub total: usize,
+    pub bound: usize,
+    pub available: usize,
+    /// Not yet available, or a phase this version does not know.
+    pub pending: usize,
+    pub released: usize,
+    pub failed: usize,
+}
+absorb!(VolumeSummary {
+    total,
+    bound,
+    available,
+    pending,
+    released,
+    failed
+});
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ClusterEvent {
     pub timestamp: String,
@@ -168,6 +252,13 @@ pub struct Overview {
     pub nodes: Availability<NodeSummary>,
     pub pods: Availability<PodSummary>,
     pub deployments: Availability<DeploymentSummary>,
+    pub statefulsets: Availability<ReplicaSummary>,
+    pub daemonsets: Availability<ReplicaSummary>,
+    pub replicasets: Availability<ReplicaSummary>,
+    pub jobs: Availability<JobSummary>,
+    pub volume_claims: Availability<ClaimSummary>,
+    /// Cluster-scoped: never narrowed by the selected namespace.
+    pub volumes: Availability<VolumeSummary>,
     pub events: Availability<Vec<ClusterEvent>>,
     pub live: LiveMetrics,
 }
@@ -183,6 +274,12 @@ impl Overview {
             nodes: Availability::Loading,
             pods: Availability::Loading,
             deployments: Availability::Loading,
+            statefulsets: Availability::Loading,
+            daemonsets: Availability::Loading,
+            replicasets: Availability::Loading,
+            jobs: Availability::Loading,
+            volume_claims: Availability::Loading,
+            volumes: Availability::Loading,
             events: Availability::Loading,
             live: LiveMetrics {
                 nodes: Availability::Loading,
@@ -199,6 +296,12 @@ impl Overview {
             self.nodes.is_loading(),
             self.pods.is_loading(),
             self.deployments.is_loading(),
+            self.statefulsets.is_loading(),
+            self.daemonsets.is_loading(),
+            self.replicasets.is_loading(),
+            self.jobs.is_loading(),
+            self.volume_claims.is_loading(),
+            self.volumes.is_loading(),
             self.events.is_loading(),
             self.live.nodes.is_loading(),
             self.live.pods.is_loading(),
@@ -216,6 +319,12 @@ impl Overview {
         self.nodes.finish_loading(reason);
         self.pods.finish_loading(reason);
         self.deployments.finish_loading(reason);
+        self.statefulsets.finish_loading(reason);
+        self.daemonsets.finish_loading(reason);
+        self.replicasets.finish_loading(reason);
+        self.jobs.finish_loading(reason);
+        self.volume_claims.finish_loading(reason);
+        self.volumes.finish_loading(reason);
         self.events.finish_loading(reason);
         self.live.nodes.finish_loading(reason);
         self.live.pods.finish_loading(reason);
@@ -480,6 +589,122 @@ pub fn deployment_summary(value: &Value) -> Result<DeploymentSummary> {
     })
 }
 
+fn count(value: &Value, pointer: &str) -> usize {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_u64)
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+fn replica_summary(
+    value: &Value,
+    desired_and_ready: impl Fn(&Value) -> (usize, usize),
+) -> Result<ReplicaSummary> {
+    let mut summary = ReplicaSummary::default();
+    for item in items(value)? {
+        let (desired, ready) = desired_and_ready(item);
+        summary.total += 1;
+        if desired == 0 {
+            summary.idle += 1;
+        } else if ready >= desired {
+            summary.ready += 1;
+        } else {
+            summary.degraded += 1;
+        }
+    }
+    Ok(summary)
+}
+
+/// `spec.replicas` defaults to 1 when omitted, as the API server does.
+fn desired_replicas(item: &Value) -> usize {
+    item.pointer("/spec/replicas")
+        .and_then(Value::as_u64)
+        .map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+pub fn statefulset_summary(value: &Value) -> Result<ReplicaSummary> {
+    replica_summary(value, |item| {
+        (desired_replicas(item), count(item, "/status/readyReplicas"))
+    })
+}
+
+pub fn replicaset_summary(value: &Value) -> Result<ReplicaSummary> {
+    replica_summary(value, |item| {
+        (desired_replicas(item), count(item, "/status/readyReplicas"))
+    })
+}
+
+pub fn daemonset_summary(value: &Value) -> Result<ReplicaSummary> {
+    replica_summary(value, |item| {
+        (
+            count(item, "/status/desiredNumberScheduled"),
+            count(item, "/status/numberReady"),
+        )
+    })
+}
+
+fn has_condition(item: &Value, kinds: &[&str]) -> bool {
+    item.pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c["status"] == "True" && kinds.iter().any(|kind| c["type"] == *kind))
+        })
+}
+
+pub fn job_summary(value: &Value) -> Result<JobSummary> {
+    let mut summary = JobSummary::default();
+    for item in items(value)? {
+        summary.total += 1;
+        if has_condition(item, &["Failed", "FailureTarget"]) {
+            summary.failed += 1;
+        } else if has_condition(item, &["Complete", "SuccessCriteriaMet"]) {
+            summary.succeeded += 1;
+        } else if item.pointer("/spec/suspend") == Some(&Value::Bool(true)) {
+            summary.suspended += 1;
+        } else {
+            summary.active += 1;
+        }
+    }
+    Ok(summary)
+}
+
+fn phase(item: &Value) -> &str {
+    item.pointer("/status/phase")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+pub fn claim_summary(value: &Value) -> Result<ClaimSummary> {
+    let mut summary = ClaimSummary::default();
+    for item in items(value)? {
+        summary.total += 1;
+        match phase(item) {
+            "Bound" => summary.bound += 1,
+            "Lost" => summary.lost += 1,
+            // A claim that has not been bound yet may report no phase.
+            _ => summary.pending += 1,
+        }
+    }
+    Ok(summary)
+}
+
+pub fn volume_summary(value: &Value) -> Result<VolumeSummary> {
+    let mut summary = VolumeSummary::default();
+    for item in items(value)? {
+        summary.total += 1;
+        match phase(item) {
+            "Bound" => summary.bound += 1,
+            "Available" => summary.available += 1,
+            "Released" => summary.released += 1,
+            "Failed" => summary.failed += 1,
+            _ => summary.pending += 1,
+        }
+    }
+    Ok(summary)
+}
+
 pub fn events(value: Value) -> Result<Vec<ClusterEvent>> {
     let mut rows = Vec::new();
     for event in items(&value)? {
@@ -544,6 +769,37 @@ pub fn demo_overview(namespace: Option<&str>) -> Overview {
     let pod_metrics = json!({"items":items(&all_pods).expect("demo metrics").iter().filter(|p| namespace.is_none() || p["metadata"]["namespace"].as_str() == namespace).collect::<Vec<_>>()});
     let pods = json!({"items":demo_resources(Kind::Pods, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
     let deployments = json!({"items":demo_resources(Kind::Deployments, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
+    let in_scope = |list: Value| json!({"items":items(&list).expect("demo list").iter().filter(|item| namespace.is_none() || item["metadata"]["namespace"].as_str() == namespace).collect::<Vec<_>>()});
+    let statefulsets = in_scope(json!({"items":[
+        {"metadata":{"name":"ledger-db","namespace":"payments"},"spec":{"replicas":3},"status":{"readyReplicas":2}},
+        {"metadata":{"name":"cache","namespace":"default"},"spec":{"replicas":1},"status":{"readyReplicas":1}}
+    ]}));
+    let daemonsets = in_scope(json!({"items":[
+        {"metadata":{"name":"kube-proxy","namespace":"kube-system"},"status":{"desiredNumberScheduled":2,"numberReady":2}},
+        {"metadata":{"name":"node-exporter","namespace":"kube-system"},"status":{"desiredNumberScheduled":2,"numberReady":2}}
+    ]}));
+    let replicasets = in_scope(json!({"items":[
+        {"metadata":{"name":"gateway-7cf8d","namespace":"default"},"spec":{"replicas":2},"status":{"readyReplicas":2}},
+        {"metadata":{"name":"gateway-5b21a","namespace":"default"},"spec":{"replicas":0},"status":{}},
+        {"metadata":{"name":"payments-64dc9","namespace":"payments"},"spec":{"replicas":2},"status":{"readyReplicas":1}}
+    ]}));
+    let jobs = in_scope(json!({"items":[
+        {"metadata":{"name":"nightly-report-29411","namespace":"payments"},"status":{"conditions":[{"type":"Complete","status":"True"}]}},
+        {"metadata":{"name":"settlement-29412","namespace":"payments"},"status":{"active":1}},
+        {"metadata":{"name":"migrate-schema","namespace":"default"},"status":{"conditions":[{"type":"Failed","status":"True"}]}}
+    ]}));
+    let volume_claims = in_scope(json!({"items":[
+        {"metadata":{"name":"data-ledger-db-0","namespace":"payments"},"status":{"phase":"Bound"}},
+        {"metadata":{"name":"data-ledger-db-1","namespace":"payments"},"status":{"phase":"Bound"}},
+        {"metadata":{"name":"data-ledger-db-2","namespace":"payments"},"status":{"phase":"Pending"}},
+        {"metadata":{"name":"cache-data","namespace":"default"},"status":{"phase":"Bound"}}
+    ]}));
+    let volumes = json!({"items":[
+        {"metadata":{"name":"pvc-1a2b"},"status":{"phase":"Bound"}},
+        {"metadata":{"name":"pvc-3c4d"},"status":{"phase":"Bound"}},
+        {"metadata":{"name":"pvc-5e6f"},"status":{"phase":"Bound"}},
+        {"metadata":{"name":"pvc-7a8b"},"status":{"phase":"Released"}}
+    ]});
     Overview {
         cluster: ClusterInfo {
             name: Availability::Available {
@@ -557,6 +813,12 @@ pub fn demo_overview(namespace: Option<&str>) -> Overview {
         nodes: Availability::from_result(node_summary(&nodes)),
         pods: Availability::from_result(pod_summary(&pods)),
         deployments: Availability::from_result(deployment_summary(&deployments)),
+        statefulsets: Availability::from_result(statefulset_summary(&statefulsets)),
+        daemonsets: Availability::from_result(daemonset_summary(&daemonsets)),
+        replicasets: Availability::from_result(replicaset_summary(&replicasets)),
+        jobs: Availability::from_result(job_summary(&jobs)),
+        volume_claims: Availability::from_result(claim_summary(&volume_claims)),
+        volumes: Availability::from_result(volume_summary(&volumes)),
         events: Availability::Available {
             data: if namespace.is_none() || namespace == Some("payments") {
                 vec![ClusterEvent {
@@ -658,14 +920,163 @@ mod tests {
     #[test]
     fn overview_metadata_stops_loading_on_cancellation_without_replacing_known_identity() {
         let mut overview = Overview::loading();
-        assert_eq!(overview.progress(), (0, 8));
+        assert_eq!(overview.progress(), (0, 14));
         overview.cluster.name = Availability::Available {
             data: "selected-cluster".into(),
         };
         overview.finish_loading("Read cancelled");
         assert_eq!(overview.cluster.name.data().unwrap(), "selected-cluster");
         assert_eq!(overview.cluster.version.reason(), Some("Read cancelled"));
-        assert_eq!(overview.progress(), (8, 8));
+        assert_eq!(overview.progress(), (14, 14));
+    }
+
+    #[test]
+    fn replica_controllers_split_into_ready_degraded_and_idle() {
+        let statefulsets = json!({"items":[
+            {"spec":{"replicas":3},"status":{"readyReplicas":3}},
+            {"spec":{"replicas":3},"status":{"readyReplicas":1}},
+            // spec.replicas omitted means 1; no readyReplicas means 0 ready.
+            {"spec":{},"status":{}},
+            {"spec":{"replicas":0},"status":{}}
+        ]});
+        assert_eq!(
+            statefulset_summary(&statefulsets).unwrap(),
+            ReplicaSummary {
+                total: 4,
+                ready: 1,
+                degraded: 2,
+                idle: 1
+            }
+        );
+        let replicasets = json!({"items":[
+            {"spec":{"replicas":2},"status":{"readyReplicas":2}},
+            {"spec":{"replicas":0},"status":{"replicas":0}}
+        ]});
+        assert_eq!(
+            replicaset_summary(&replicasets).unwrap(),
+            ReplicaSummary {
+                total: 2,
+                ready: 1,
+                degraded: 0,
+                idle: 1
+            }
+        );
+        let daemonsets = json!({"items":[
+            {"status":{"desiredNumberScheduled":3,"numberReady":3}},
+            {"status":{"desiredNumberScheduled":3,"numberReady":2}},
+            {"status":{"desiredNumberScheduled":0,"numberReady":0}}
+        ]});
+        assert_eq!(
+            daemonset_summary(&daemonsets).unwrap(),
+            ReplicaSummary {
+                total: 3,
+                ready: 1,
+                degraded: 1,
+                idle: 1
+            }
+        );
+        assert!(statefulset_summary(&json!({})).is_err());
+    }
+
+    #[test]
+    fn jobs_count_each_job_once_with_failure_taking_precedence() {
+        let jobs = json!({"items":[
+            {"status":{"conditions":[{"type":"Complete","status":"True"}]}},
+            {"status":{"conditions":[{"type":"SuccessCriteriaMet","status":"True"}]}},
+            {"status":{"conditions":[{"type":"Failed","status":"True"}]}},
+            {"status":{"conditions":[{"type":"FailureTarget","status":"True"},{"type":"Complete","status":"False"}]}},
+            {"spec":{"suspend":true},"status":{}},
+            {"status":{"active":1,"conditions":[{"type":"Failed","status":"False"}]}},
+            {"status":{}}
+        ]});
+        assert_eq!(
+            job_summary(&jobs).unwrap(),
+            JobSummary {
+                total: 7,
+                active: 2,
+                succeeded: 2,
+                failed: 2,
+                suspended: 1
+            }
+        );
+    }
+
+    #[test]
+    fn storage_phases_treat_unbound_or_unknown_as_pending() {
+        let claims = json!({"items":[
+            {"status":{"phase":"Bound"}},
+            {"status":{"phase":"Pending"}},
+            {"status":{}},
+            {"status":{"phase":"Lost"}}
+        ]});
+        assert_eq!(
+            claim_summary(&claims).unwrap(),
+            ClaimSummary {
+                total: 4,
+                bound: 1,
+                pending: 2,
+                lost: 1
+            }
+        );
+        let volumes = json!({"items":[
+            {"status":{"phase":"Bound"}},
+            {"status":{"phase":"Available"}},
+            {"status":{"phase":"Released"}},
+            {"status":{"phase":"Failed"}},
+            {"status":{"phase":"Pending"}},
+            {"status":{"phase":"SomethingNew"}}
+        ]});
+        assert_eq!(
+            volume_summary(&volumes).unwrap(),
+            VolumeSummary {
+                total: 6,
+                bound: 1,
+                available: 1,
+                pending: 2,
+                released: 1,
+                failed: 1
+            }
+        );
+    }
+
+    #[test]
+    fn page_summaries_add_up_to_the_whole_list() {
+        let mut running = ReplicaSummary {
+            total: 2,
+            ready: 1,
+            degraded: 1,
+            idle: 0,
+        };
+        running.absorb(&ReplicaSummary {
+            total: 3,
+            ready: 1,
+            degraded: 0,
+            idle: 2,
+        });
+        assert_eq!(
+            running,
+            ReplicaSummary {
+                total: 5,
+                ready: 2,
+                degraded: 1,
+                idle: 2
+            }
+        );
+    }
+
+    #[test]
+    fn demo_overview_scopes_namespaced_inventory_but_not_volumes() {
+        let all = demo_overview(None);
+        let payments = demo_overview(Some("payments"));
+        assert_eq!(all.statefulsets.data().unwrap().total, 2);
+        assert_eq!(payments.statefulsets.data().unwrap().degraded, 1);
+        assert_eq!(payments.daemonsets.data().unwrap().total, 0);
+        assert_eq!(payments.volume_claims.data().unwrap().pending, 1);
+        assert_eq!(
+            payments.volumes.data().unwrap(),
+            all.volumes.data().unwrap(),
+            "PersistentVolumes are cluster-scoped"
+        );
     }
 
     #[test]

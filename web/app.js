@@ -499,6 +499,28 @@ function renderTelemetry() {
       card.append(button);
     });
     root.append(cards);
+    root.append(element("h2","overview-subheading","Controllers & storage"));
+    const plural=(count,label)=>count?` · ${count} ${label}`:"";
+    const replicas=(d)=>`${d.ready} / ${d.total-d.idle}`;
+    const replicaDetail=(d)=>d.total?`ready${plural(d.degraded,"degraded")}${plural(d.idle,"idle")} · ${scope}`:`none · ${scope}`;
+    const inventory=element("div","overview-cards");
+    inventory.append(
+      metricCard("STATEFULSETS",data.statefulsets,replicas,replicaDetail),
+      metricCard("DAEMONSETS",data.daemonsets,replicas,replicaDetail),
+      metricCard("REPLICASETS",data.replicasets,replicas,replicaDetail),
+      metricCard("JOBS",data.jobs,(d)=>String(d.total),(d)=>d.total?`${d.active} active · ${d.succeeded} complete · ${d.failed} failed${plural(d.suspended,"suspended")} · ${scope}`:`none · ${scope}`),
+      metricCard("PERSISTENT VOLUME CLAIMS",data.volume_claims,(d)=>`${d.bound} / ${d.total}`,(d)=>`bound${plural(d.pending,"pending")}${plural(d.lost,"lost")} · ${scope}`),
+      metricCard("PERSISTENT VOLUMES",data.volumes,(d)=>`${d.bound} / ${d.total}`,(d)=>`bound${plural(d.available,"available")}${plural(d.pending,"pending")}${plural(d.released,"released")}${plural(d.failed,"failed")} · cluster-wide`),
+    );
+    const attention=[
+      (d)=>d.degraded>0,(d)=>d.degraded>0,(d)=>d.degraded>0,
+      (d)=>d.failed>0,(d)=>d.pending+d.lost>0,(d)=>d.failed>0,
+    ];
+    const sources=[data.statefulsets,data.daemonsets,data.replicasets,data.jobs,data.volume_claims,data.volumes];
+    [...inventory.children].forEach((card,index)=>{
+      if (isAvailable(sources[index]) && attention[index](sources[index].data)) card.classList.add("metric-attention");
+    });
+    root.append(inventory);
     const components=element("section","metric-card");
     components.append(element("h2","","Detected components"));
     components.append(element("p","muted",`Heuristic signals from scanned pods · ${scope}. Not an installation or health guarantee. Namespace hints are marked ?. Empty namespaces and CRDs are not queried; Heptio is a legacy name/vendor hint.`));
