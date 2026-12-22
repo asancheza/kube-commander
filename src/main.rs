@@ -15,6 +15,7 @@ mod info;
 mod inspector;
 mod links;
 mod local;
+mod logstream;
 mod metrics;
 mod model;
 mod network;

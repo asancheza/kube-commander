@@ -19,6 +19,7 @@ use crate::{
 };
 
 const MAX_SESSIONS: usize = 8;
+const MAX_LOG_STREAMS: usize = 4;
 const LEASE: Duration = Duration::from_secs(45);
 
 #[derive(Clone)]
@@ -70,6 +71,21 @@ pub enum Request {
         lines: u16,
     },
     SessionClose {
+        id: String,
+    },
+    /// Read-only: follows `kubectl logs` for one pod. No `--allow-sensitive`.
+    LogStart {
+        target: Target,
+        resource: Resource,
+        container: Option<String>,
+        tail: Option<u32>,
+    },
+    LogPoll {
+        id: String,
+        #[serde(default)]
+        after: u64,
+    },
+    LogStop {
         id: String,
     },
 }
@@ -214,12 +230,19 @@ struct Managed {
 
 pub struct Sessions {
     entries: BTreeMap<String, Managed>,
+    logs: BTreeMap<String, ManagedLog>,
+}
+
+struct ManagedLog {
+    stream: crate::logstream::Stream,
+    touched: Instant,
 }
 
 impl Sessions {
     pub fn shared() -> Arc<Mutex<Self>> {
         let sessions = Arc::new(Mutex::new(Self {
             entries: BTreeMap::new(),
+            logs: BTreeMap::new(),
         }));
         let weak = Arc::downgrade(&sessions);
         std::thread::spawn(move || {
@@ -241,6 +264,8 @@ impl Sessions {
     }
 
     fn reap(&mut self) {
+        // Dropping a stream stops kubectl without waiting under this lock.
+        self.logs.retain(|_, entry| entry.touched.elapsed() < LEASE);
         let expired = self
             .entries
             .iter()
@@ -265,6 +290,19 @@ impl Sessions {
         entry.touched = Instant::now();
         Ok(entry)
     }
+}
+
+fn log_snapshot(id: &str, stream: &crate::logstream::Stream, after: u64) -> Value {
+    use crate::logstream::{MAX_BYTES, MAX_LINE_BYTES, MAX_LINES, POLL_LIMIT};
+    let state = stream.state();
+    let (lines, more) = state.buffer.since(after, POLL_LIMIT);
+    json!({"type":"log_stream","id":id,"label":stream.spec.label(),
+        "container":stream.spec.container,"status":state.status,
+        "lines":lines,"last":state.buffer.last_seq(),"more":more,
+        "dropped":state.buffer.dropped,"cut":state.buffer.cut,
+        "buffered":state.buffer.lines().len(),"bytes":state.buffer.bytes(),
+        "stderr":state.stderr,
+        "limits":{"lines":MAX_LINES,"bytes":MAX_BYTES,"line_bytes":MAX_LINE_BYTES}})
 }
 
 #[derive(serde::Serialize)]
@@ -591,6 +629,72 @@ pub fn execute(
                 },
             );
             Ok(value)
+        }
+        Request::LogStart {
+            target,
+            resource,
+            container,
+            tail,
+        } => {
+            let spec = crate::logstream::Spec::for_pod(
+                &target,
+                &resource,
+                container,
+                tail.unwrap_or(crate::logstream::DEFAULT_TAIL),
+            )?;
+            let containers = crate::logstream::containers(&resource.raw);
+            let mut manager = sessions
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Log stream state unavailable"))?;
+            manager.reap();
+            ensure!(
+                manager.logs.len() < MAX_LOG_STREAMS,
+                "Close a live log stream before opening another (maximum {MAX_LOG_STREAMS})"
+            );
+            let stream = if options.demo {
+                crate::logstream::Stream::demo(
+                    spec,
+                    containers.iter().map(|c| c.name.clone()).collect(),
+                )
+            } else {
+                crate::logstream::Stream::start(
+                    spec,
+                    std::ffi::OsStr::new("kubectl"),
+                    options.kubeconfig.as_deref(),
+                    &options.log,
+                )?
+            };
+            let id = format!("{:032x}", rand::random::<u128>());
+            let mut value = log_snapshot(&id, &stream, 0);
+            value["containers"] = json!(containers);
+            manager.logs.insert(
+                id,
+                ManagedLog {
+                    stream,
+                    touched: Instant::now(),
+                },
+            );
+            Ok(value)
+        }
+        Request::LogPoll { id, after } => {
+            let mut manager = sessions
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Log stream state unavailable"))?;
+            manager.reap();
+            let entry = manager.logs.get_mut(&id).context(
+                "Live log stream is unknown or its 45-second lease expired; open it again",
+            )?;
+            entry.touched = Instant::now();
+            Ok(log_snapshot(&id, &entry.stream, after))
+        }
+        Request::LogStop { id } => {
+            let mut manager = sessions
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Log stream state unavailable"))?;
+            let stopped = manager.logs.remove(&id).is_some();
+            Ok(
+                json!({"type":"mutated","text":if stopped {"Live logs stopped"} else {"Live logs were already stopped"}}),
+            )
         }
         Request::SessionList => {
             let mut sessions = sessions

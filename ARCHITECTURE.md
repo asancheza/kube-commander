@@ -24,6 +24,7 @@ For an English code walkthrough, including example request flows and extension p
 | `src/cost.rs`, `src/utility.rs` | Sourced configured compute estimates and bounded utility-image presets |
 | `src/command_log.rs` | Bounded in-memory invocation lifecycle records and redacted command previews |
 | `src/sessions.rs` | Exec/forward/utility-pod forms and validated kubectl argument plans |
+| `src/logstream.rs` | Live `kubectl logs --follow` streams, the bounded line buffer, filter/search and the TUI log viewer state |
 | `src/inspector.rs` | Readable resource descriptions derived from the loaded JSON |
 | `src/components.rs` | Evidence-based component hints derived from scanned pods |
 | `src/argo.rs` | Argo resource normalization, discovery/source states, and synthetic fixtures |
@@ -183,6 +184,14 @@ TUI JSON rendering adds syntax colors, logical line numbers, and indentation gui
 Panels already received remain available. Pending panels move to an explicit cancelled state; they are not presented as successfully loaded. An in-flight Prometheus HTTP query finishes according to its timeout, up to 8 s. This shortcut does not cancel mutations.
 
 Navigation shortcuts during a read are not discarded: they retain the latest requested key, cancel the previous query, and apply that navigation once the worker confirms completion. A mutation is never replayed this way.
+
+### Live container logs
+
+`l` on a Pod opens a live log viewer. Each stream is its own `kubectl logs --follow --timestamps` child process, outside the single request worker, so a long-running follow never blocks other reads. It has no `--request-timeout`, because kubectl applies that to the whole request. One container is streamed with `--container`; all containers use `--all-containers --prefix`, and the container name is parsed from the prefix. The container must be in the Pod spec; a Pod with one container selects it.
+
+Lines go into a ring buffer bounded to 5,000 lines and 2 MiB. A line longer than 4 KiB is cut and marked. The oldest lines are dropped first and the count is shown. Control characters are removed. Pause freezes the view at a sequence number while reading continues, and shows how many lines are waiting. The filter keeps lines that contain every term, `!term` hides lines, and search highlights matches without hiding lines. Closing the viewer, switching container or quitting stops kubectl; on Unix the whole process group is stopped.
+
+The web uses the same streams through leased `log_start`/`log_poll`/`log_stop` commands: at most four streams, each closed when it is not polled for 45 seconds. Log streams are read-only and do not need `--allow-sensitive`. `kube-commander logs <pod> --follow` streams in the CLI until Ctrl+C.
 
 ### Custom links and browser worker
 

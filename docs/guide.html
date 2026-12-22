@@ -129,7 +129,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
           <tr><td>Find a resource</td><td><kbd>/</kbd> filters name, namespace, status, and summary; <kbd>Esc</kbd> clears.</td></tr>
           <tr><td>Inspect raw data</td><td><kbd>v</kbd> toggles description/JSON. <kbd>Enter</kbd> or <kbd>F3</kbd> opens full JSON, with line numbers and indentation guides.</td></tr>
           <tr><td>Follow relationships</td><td><kbd>o</kbd> loads ownership by UID, node assignment, storage references, Service endpoints, or NodePool associations on request.</td></tr>
-          <tr><td>Read logs</td><td><kbd>l</kbd> shows a timestamped snapshot, up to 300 lines per container. This is not a live stream.</td></tr>
+          <tr><td>Read logs</td><td><kbd>l</kbd> follows the Pod's logs live: choose a container with <kbd>c</kbd>, filter with <kbd>f</kbd> (<code>!term</code> hides lines), search with <kbd>/</kbd> and <kbd>n</kbd>/<kbd>N</kbd>, pause with Space. The viewer keeps the latest 5,000 lines (2 MiB).</td></tr>
           <tr><td>Use the clipboard</td><td><kbd>y</kbd> copies a name; <kbd>Y</kbd> copies namespace/name. <kbd>:</kbd> prepares a context-pinned kubectl command; Enter copies, never executes.</td></tr>
           <tr><td>Refresh or cancel</td><td><kbd>r</kbd> / <kbd>F5</kbd> forces a refresh. <kbd>Esc</kbd> cancels a read, not a mutation. Selection survives refresh by UID.</td></tr>
         </tbody></table></div>
@@ -332,7 +332,7 @@ kube-commander --kubeconfig /path/to/config --context staging</code></pre></div>
           <tr><td><kbd>x</kbd> / <kbd>u</kbd> / <kbd>d</kbd> in Nodes</td><td>Cordon / uncordon / drain</td></tr>
           <tr><td><kbd>s</kbd> / <kbd>Shift+S</kbd> in Nodes</td><td>Interactive SSH destination / one remote SSH command</td></tr>
           <tr><td><kbd>e</kbd> in Pods / <kbd>p</kbd></td><td>Container shell / Pod or Service port-forward</td></tr>
-          <tr><td><kbd>l</kbd> / <kbd>Shift+R</kbd></td><td>Pod logs (also Jobs in Explorer) / Deployment rollout restart</td></tr>
+          <tr><td><kbd>l</kbd> / <kbd>Shift+R</kbd></td><td>Live Pod logs (Job log snapshot in Explorer) / Deployment rollout restart</td></tr>
           <tr><td><kbd>e</kbd> in Quotas</td><td>Edit limits: Enter value, k key, a add, Delete remove, Ctrl+S review</td></tr>
           <tr><td><kbd>b</kbd> in Explorer / Network</td><td>Discover API types / choose loaded Network resource type</td></tr>
           <tr><td><kbd>i</kbd> in Overview / Argo / Network</td><td>Component evidence / source and error reports</td></tr>

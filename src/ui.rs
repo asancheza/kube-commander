@@ -1913,6 +1913,7 @@ fn draw_metrics(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
     let area = match modal {
         Modal::Themes { .. } => popup(bounds, 62, crate::theme::Theme::ALL.len() as u16 + 4),
+        Modal::LogStream(_) => popup(bounds, bounds.width.saturating_sub(2), bounds.height),
         Modal::Session { .. } => popup(bounds, 110, bounds.height.saturating_sub(2)),
         Modal::Confirm { .. } => popup(bounds, 90, 18),
         Modal::Actions { items, .. }
@@ -2605,8 +2606,268 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, bounds: Rect) {
                 &mut state,
             );
         }
+        Modal::LogStream(viewer) => draw_log_stream(frame, viewer, area),
     }
     app.theme.apply(frame, area, None);
+}
+
+fn draw_log_stream(frame: &mut Frame, viewer: &crate::logstream::Viewer, area: Rect) {
+    use crate::logstream::{Field, MAX_LINE_BYTES, MAX_LINES, Status};
+    let shown = viewer.visible();
+    let paused = viewer.paused.is_some();
+    let attention = paused || matches!(shown.status, Status::Failed(_));
+    let border = if attention { ORANGE } else { BORDER };
+    let outer = block(format!(" LIVE LOGS · {} ", viewer.stream.spec.label()))
+        .border_style(Style::default().fg(border))
+        .title_bottom(
+            " Esc close · Space pause · ↑↓ PgUp/PgDn scroll · End live · f filter · / search · n/N match · c/C container · w wrap · t time · x clear · r reconnect ",
+        );
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(inner);
+
+    let mut chips = vec![Span::styled(" Container ", Style::default().fg(MUTED))];
+    let names = std::iter::once(("All".to_owned(), "")).chain(viewer.containers.iter().map(|c| {
+        (
+            c.name.clone(),
+            match c.kind {
+                "init" => " init",
+                "ephemeral" => " debug",
+                _ => "",
+            },
+        )
+    }));
+    for (index, (name, kind)) in names.enumerate() {
+        let style = if index == viewer.choice {
+            Style::default()
+                .fg(BG)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        chips.push(Span::styled(format!(" {name} "), style));
+        if !kind.is_empty() {
+            chips.push(Span::styled(kind, Style::default().fg(MUTED)));
+        }
+        chips.push(Span::raw(" "));
+    }
+    chips.push(Span::styled("c/C switch", Style::default().fg(MUTED)));
+    frame.render_widget(Paragraph::new(Line::from(chips)), parts[0]);
+
+    // Each field names the key that opens it. While typing, the field is a
+    // wide highlighted box, so it is clear where the keys go.
+    let field = |key: &str, label: &str, value: &str, editing: bool| {
+        let style = if editing {
+            Style::default()
+                .fg(BG)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else if value.is_empty() {
+            Style::default().fg(MUTED)
+        } else {
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD)
+        };
+        let text = match (value.is_empty(), editing) {
+            (_, true) => format!(
+                "{value}▏{}",
+                " ".repeat(24usize.saturating_sub(value.chars().count()))
+            ),
+            (true, false) => "none".into(),
+            (false, false) => value.to_owned(),
+        };
+        let label_style = if editing {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        [
+            Span::styled(
+                format!(" {key} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{label} "), label_style),
+            Span::styled(format!(" {text} "), style),
+        ]
+    };
+    let matches = shown
+        .lines
+        .iter()
+        .filter(|line| !viewer.query.hits(viewer.shown(line)).is_empty())
+        .count();
+    let mut query = Vec::new();
+    query.extend(field(
+        "f",
+        "Filter",
+        &viewer.query.filter,
+        viewer.editing == Some(Field::Filter),
+    ));
+    query.push(Span::raw("   "));
+    query.extend(field(
+        "/",
+        "Search",
+        &viewer.query.search,
+        viewer.editing == Some(Field::Search),
+    ));
+    if !viewer.query.search.is_empty() {
+        let position = viewer.hit.map_or("–".into(), |hit| (hit + 1).to_string());
+        query.push(Span::styled(
+            format!("  {position} of {matches} matching lines"),
+            Style::default().fg(MUTED),
+        ));
+    }
+    if viewer.editing.is_some() {
+        query.push(Span::styled(
+            "   Enter done · Ctrl+U clear · !word hides",
+            Style::default().fg(MUTED),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(query)), parts[1]);
+
+    let (label, color) = match (&shown.status, paused) {
+        (Status::Failed(_), _) => (shown.status.label(), ORANGE),
+        (_, true) => (
+            format!(
+                "PAUSED · {} new lines waiting · End or Space resumes",
+                shown.waiting
+            ),
+            ORANGE,
+        ),
+        (Status::Live, false) => ("● LIVE · following".into(), ACCENT),
+        (status, false) => (status.label(), MUTED),
+    };
+    let mut status = vec![
+        Span::styled(
+            format!(" {label} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                " · {} of {} buffered lines shown",
+                shown.lines.len(),
+                shown.total
+            ),
+            Style::default().fg(MUTED),
+        ),
+    ];
+    if shown.dropped > 0 {
+        status.push(Span::styled(
+            format!(
+                " · {} older lines dropped (keeps {MAX_LINES} lines / 2 MiB)",
+                shown.dropped
+            ),
+            Style::default().fg(MUTED),
+        ));
+    }
+    if shown.cut > 0 {
+        status.push(Span::styled(
+            format!(
+                " · {} lines cut at {} KiB",
+                shown.cut,
+                MAX_LINE_BYTES / 1024
+            ),
+            Style::default().fg(MUTED),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(status)), parts[2]);
+
+    let body = parts[3];
+    if shown.lines.is_empty() {
+        let message = match &shown.status {
+            Status::Failed(_) => viewer.stream.state().stderr.clone(),
+            _ if shown.total > 0 => "No buffered line matches the filter. x clears it.".into(),
+            Status::Connecting | Status::Live => "Waiting for log lines…".into(),
+            _ => "The stream ended without output. r reconnects.".into(),
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(MUTED)),
+            body,
+        );
+        return;
+    }
+    let width = usize::from(body.width.max(1));
+    let end = shown.lines.len() - viewer.scroll.min(shown.lines.len() - 1);
+    let selected = viewer.hit.and_then(|hit| {
+        shown
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !viewer.query.hits(viewer.shown(line)).is_empty())
+            .nth(hit)
+            .map(|(index, _)| index)
+    });
+    let mut rows = 0;
+    let mut start = end;
+    while start > 0 && rows < usize::from(body.height) {
+        let line = &shown.lines[start - 1];
+        let length =
+            viewer.shown(line).chars().count() + line.container.as_ref().map_or(0, |c| c.len() + 3);
+        rows += if viewer.wrap {
+            length.div_ceil(width).max(1)
+        } else {
+            1
+        };
+        start -= 1;
+    }
+    let lines = shown.lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| {
+            let text = viewer.shown(line);
+            let current = selected == Some(start + offset);
+            let upper = text.to_ascii_uppercase();
+            let base = if current {
+                Style::default().fg(TEXT).bg(BORDER)
+            } else if ["ERROR", "FATAL", "PANIC"]
+                .iter()
+                .any(|word| upper.contains(word))
+            {
+                Style::default().fg(ORANGE)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            let mut spans = Vec::new();
+            if let Some(container) = &line.container {
+                spans.push(Span::styled(
+                    format!("[{container}] "),
+                    Style::default().fg(ACCENT),
+                ));
+            }
+            let mut at = 0;
+            for (from, to) in viewer.query.hits(text) {
+                spans.push(Span::styled(text[at..from].to_owned(), base));
+                spans.push(Span::styled(
+                    text[from..to].to_owned(),
+                    Style::default()
+                        .fg(BG)
+                        .bg(ORANGE)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                at = to;
+            }
+            spans.push(Span::styled(text[at..].to_owned(), base));
+            if line.cut {
+                spans.push(Span::styled(" …[cut]", Style::default().fg(MUTED)));
+            }
+            Line::from(spans)
+        })
+        .collect::<Vec<_>>();
+    let overflow = rows.saturating_sub(usize::from(body.height));
+    let mut paragraph = Paragraph::new(lines);
+    if viewer.wrap {
+        paragraph = paragraph
+            .wrap(Wrap { trim: false })
+            .scroll((overflow.min(u16::MAX as usize) as u16, 0));
+    }
+    frame.render_widget(paragraph, body);
 }
 
 fn draw_repos(frame: &mut Frame, app: &App, area: Rect, focused: bool) {
@@ -3285,6 +3546,66 @@ mod tests {
         assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), " ");
         assert_eq!(ssh_size(132, 50, false, false), (130, 17));
         assert_eq!(ssh_size(132, 50, true, false), (130, 17));
+    }
+
+    #[test]
+    fn live_log_viewer_shows_containers_status_matches_and_pause_state() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        let pod = crate::model::Resource {
+            name: "api-7d9f".into(),
+            namespace: Some("payments".into()),
+            uid: "u1".into(),
+            status: "Running".into(),
+            summary: String::new(),
+            raw: serde_json::json!({"kind":"Pod","spec":{"initContainers":[{"name":"migrate"}],
+                "containers":[{"name":"api"},{"name":"proxy"}]}}),
+        };
+        let mut viewer =
+            crate::logstream::Viewer::open(&app.target, pod, true, None, app.command_log.clone())
+                .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while viewer.visible().lines.len() < 12 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        viewer.query.search = "declined".into();
+        viewer.query.filter = "!health".into();
+        app.modal = Some(Modal::LogStream(Box::new(viewer)));
+        let screen = |app: &App, width, height| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let live = screen(&app, 140, 40);
+        assert!(live.contains("LIVE LOGS · payments/api-7d9f · all containers"));
+        assert!(live.contains(" All ") && live.contains(" migrate ") && live.contains(" proxy "));
+        assert!(live.contains("● LIVE · following"));
+        assert!(live.contains("!health"));
+        assert!(live.contains("[proxy]") && live.contains("[DEMO]"));
+        assert!(live.contains("matching lines"));
+        assert!(
+            !live.contains("/health 200"),
+            "the filter hides health checks"
+        );
+
+        let Some(Modal::LogStream(viewer)) = &mut app.modal else {
+            unreachable!()
+        };
+        viewer.pause();
+        viewer.timestamps = false;
+        let paused = screen(&app, 140, 40);
+        assert!(paused.contains("PAUSED ·"));
+        assert!(!paused.contains("2026-12-14T"), "timestamps can be hidden");
+        // The smallest supported terminal still draws the viewer.
+        let small = screen(&app, 80, 24);
+        assert!(small.contains("LIVE LOGS"));
     }
 
     #[test]

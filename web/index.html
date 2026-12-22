@@ -247,6 +247,18 @@
     <p id="quota-error" class="metric-error" role="alert"></p>
     <div class="dialog-buttons"><button id="quota-add" class="button secondary">Add limit</button><button id="quota-cancel" class="button secondary">Cancel</button><button id="quota-review" class="button danger">Review changes</button></div>
   </dialog>
+  <dialog id="log-dialog" class="log-dialog" aria-labelledby="log-title">
+    <div class="text-dialog-heading"><div><div class="dialog-eyebrow">LIVE LOGS · read-only</div><h2 id="log-title"></h2></div><button id="log-close" class="button secondary" aria-label="Stop and close live logs">Close · Esc</button></div>
+    <div class="log-controls">
+      <label>Container <select id="log-container" aria-label="Container"></select></label>
+      <label>Filter <input id="log-filter" type="search" placeholder="error !health" maxlength="200" autocomplete="off" spellcheck="false" aria-describedby="log-filter-help"></label>
+      <label>Search <input id="log-search" type="search" placeholder="Highlight text" maxlength="200" autocomplete="off" spellcheck="false"></label>
+      <div class="log-search-nav"><button id="log-prev" class="button secondary" aria-label="Previous match">↑</button><span id="log-matches" aria-live="polite"></span><button id="log-next" class="button secondary" aria-label="Next match">↓</button></div>
+    </div>
+    <p id="log-filter-help" class="log-help">Filter keeps lines that contain every term; <code>!term</code> hides lines. Search highlights without hiding. Scrolling up pauses the view; new lines keep arriving.</p>
+    <div class="log-toolbar"><button id="log-pause" class="button secondary">Pause</button><button id="log-reconnect" class="button secondary">Reconnect</button><label><input id="log-wrap" type="checkbox"> Wrap lines</label><label><input id="log-timestamps" type="checkbox" checked> Timestamps</label><span id="log-status" role="status"></span></div>
+    <pre id="log-body" class="log-body" tabindex="0"></pre>
+  </dialog>
   <dialog id="text-dialog" aria-labelledby="text-title"><div class="text-dialog-heading"><h2 id="text-title"></h2><button id="close-text" class="button secondary" aria-label="Close dialog">Close · Esc</button></div><pre id="text-body" tabindex="0"></pre></dialog>
   <dialog id="operation-dialog" aria-labelledby="operation-title">
     <h2 id="operation-title"></h2><p id="operation-description" class="multiline"></p>

@@ -396,9 +396,10 @@ function renderInspector() {
   renderParityActions(row);
   if (state.kind === "pods" || state.kind === "namespaces") {
     const button = document.createElement("button");
-    button.textContent = state.kind === "pods" ? "View logs ↗" : "Use namespace ↵";
-    button.disabled = state.busy;
-    button.addEventListener("click", () => state.kind === "pods" ? logs() : useNamespace(row.name));
+    button.textContent = state.kind === "pods" ? "Live logs ↗" : "Use namespace ↵";
+    // Live logs run beside other requests, so they stay available while busy.
+    button.disabled = state.kind !== "pods" && state.busy;
+    button.addEventListener("click", () => state.kind === "pods" ? openLiveLogs(row) : useNamespace(row.name));
     $("actions").append(button);
   }
   if (state.kind === "resourcequotas") {
@@ -896,15 +897,223 @@ async function mutate() {
   state.mutating = false;
 }
 
-async function logs() {
-  const row = selected();
-  if (!row || state.kind !== "pods") return;
-  await perform("Loading pod logs…", async () => {
-    const data = await api({ op: "logs", target: target(), resource: resourceRef(row) });
-    showText(`${identity(row)} · log snapshot · all containers`, data.text || "(No log output)");
-    $("status").textContent = "Log snapshot loaded · last 300 lines per container";
+// Live logs: the server follows `kubectl logs` and keeps a bounded buffer;
+// the browser polls for new lines and applies filter, search and pause locally.
+const LOG_LIMIT = 5000;
+const liveLog = { id: null, row: null, target: null, lines: [], last: 0, timer: null, generation: 0,
+  pausedAt: null, waiting: 0, hit: -1, status: null, info: null, dirty: false };
+
+function podContainers(raw) {
+  const spec = raw?.spec || {};
+  return [["initContainers", "init"], ["containers", "app"], ["ephemeralContainers", "ephemeral"]]
+    .flatMap(([field, kind]) => (spec[field] || []).map((c) => ({ name: c.name, kind })));
+}
+
+function logResource(row) {
+  // Only the container names are sent; the server validates the choice.
+  const names = (field) => (row.raw?.spec?.[field] || []).map((c) => ({ name: c.name }));
+  return { name: row.name, namespace: row.namespace, uid: row.uid, status: "", summary: "",
+    raw: { kind: "Pod", spec: { initContainers: names("initContainers"), containers: names("containers"),
+      ephemeralContainers: names("ephemeralContainers") } } };
+}
+
+function logKeeps(filter, line) {
+  const hay = `${line.text}\u0000${line.container || ""}`.toLowerCase();
+  return filter.split(/\s+/).filter(Boolean).every((term) => {
+    const exclude = term.startsWith("!");
+    const needle = (exclude ? term.slice(1) : term).toLowerCase();
+    return !needle || hay.includes(needle) !== exclude;
   });
 }
+
+const logText = (line) => $("log-timestamps").checked ? line.text
+  : line.text.replace(/^\d{4}-\d\d-\d\dT\S+Z /, "");
+
+function logStatusText() {
+  const status = liveLog.status || { state: "connecting" };
+  const limit = liveLog.pausedAt ?? Infinity;
+  const shown = liveLog.lines.filter((l) => l.seq <= limit && logKeeps($("log-filter").value, l)).length;
+  const parts = [];
+  let kind = "";
+  if (status.state === "failed") { parts.push(`FAILED · ${status.detail}`); kind = "attention"; }
+  else if (liveLog.pausedAt !== null) {
+    parts.push(`PAUSED · ${liveLog.waiting} new lines waiting`); kind = "attention";
+  } else if (status.state === "live") { parts.push("● LIVE · following"); kind = "live"; }
+  else parts.push(status.state.toUpperCase());
+  parts.push(`${shown} of ${liveLog.lines.length} buffered lines shown`);
+  const info = liveLog.info;
+  if (info?.dropped) parts.push(`${info.dropped} older lines dropped (keeps ${info.limits.lines} lines / ${Math.round(info.limits.bytes / 1048576)} MiB)`);
+  if (info?.cut) parts.push(`${info.cut} lines cut at ${info.limits.line_bytes / 1024} KiB`);
+  $("log-status").textContent = parts.join(" · ");
+  $("log-status").className = kind;
+  $("log-pause").textContent = liveLog.pausedAt === null ? "Pause" : "Resume";
+}
+
+function renderLogLines() {
+  const body = $("log-body");
+  const filter = $("log-filter").value;
+  const search = $("log-search").value;
+  const limit = liveLog.pausedAt ?? Infinity;
+  const shown = liveLog.lines.filter((l) => l.seq <= limit && logKeeps(filter, l));
+  const pattern = search ? new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi") : null;
+  const fragment = document.createDocumentFragment();
+  let matches = 0;
+  for (const line of shown) {
+    const text = logText(line);
+    const row = element("span", /\b(ERROR|FATAL|PANIC)\b/i.test(text) ? "log-line error" : "log-line");
+    row.dataset.seq = String(line.seq);
+    if (line.container) row.append(element("span", "log-container", `[${line.container}] `));
+    let at = 0;
+    let hit = false;
+    if (pattern) {
+      for (const match of text.matchAll(pattern)) {
+        row.append(document.createTextNode(text.slice(at, match.index)), element("mark", "", match[0]));
+        at = match.index + match[0].length;
+        hit = true;
+      }
+    }
+    row.append(document.createTextNode(text.slice(at)));
+    if (line.cut) row.append(element("span", "log-cut", " …[cut]"));
+    if (hit) { row.classList.add("log-match"); matches += 1; }
+    fragment.append(row);
+  }
+  if (!shown.length) {
+    const failed = liveLog.status?.state === "failed";
+    fragment.append(element("span", "log-empty", failed ? (liveLog.info?.stderr || liveLog.status.detail)
+      : liveLog.lines.length ? "No buffered line matches the filter." : "Waiting for log lines…"));
+  }
+  const follow = liveLog.pausedAt === null;
+  body.replaceChildren(fragment);
+  if (follow) body.scrollTop = body.scrollHeight;
+  liveLog.dirty = false;
+  if (liveLog.hit >= matches) liveLog.hit = -1;
+  $("log-matches").textContent = search ? `${liveLog.hit < 0 ? "–" : liveLog.hit + 1} of ${matches}` : "";
+  if (liveLog.hit >= 0) body.querySelectorAll(".log-match")[liveLog.hit]?.classList.add("current");
+  logStatusText();
+}
+
+function pauseLogs() {
+  if (liveLog.pausedAt === null) { liveLog.pausedAt = liveLog.last; liveLog.waiting = 0; }
+}
+
+function resumeLogs() {
+  liveLog.pausedAt = null; liveLog.waiting = 0; liveLog.hit = -1;
+  renderLogLines();
+}
+
+function jumpLog(older) {
+  const marks = [...$("log-body").querySelectorAll(".log-match")];
+  if (!marks.length) { liveLog.hit = -1; $("log-matches").textContent = "0 matches"; return; }
+  pauseLogs();
+  liveLog.hit = liveLog.hit < 0 ? marks.length - 1
+    : older ? (liveLog.hit - 1 + marks.length) % marks.length : (liveLog.hit + 1) % marks.length;
+  for (const mark of marks) mark.classList.remove("current");
+  marks[liveLog.hit].classList.add("current");
+  marks[liveLog.hit].scrollIntoView({ block: "center" });
+  $("log-matches").textContent = `${liveLog.hit + 1} of ${marks.length}`;
+  logStatusText();
+}
+
+async function stopLiveLogs() {
+  clearTimeout(liveLog.timer);
+  liveLog.generation += 1;
+  const id = liveLog.id;
+  liveLog.id = null;
+  if (id) { try { await localApi({ op: "log_stop", id }); } catch { /* lease expiry also stops it */ } }
+}
+
+function acceptLogs(data) {
+  liveLog.info = data;
+  liveLog.status = data.status;
+  if (data.lines.length) {
+    liveLog.lines.push(...data.lines);
+    if (liveLog.lines.length > LOG_LIMIT) liveLog.lines.splice(0, liveLog.lines.length - LOG_LIMIT);
+    liveLog.last = data.lines[data.lines.length - 1].seq;
+    if (liveLog.pausedAt === null) liveLog.dirty = true;
+    else liveLog.waiting += data.lines.length;
+  }
+  if (liveLog.dirty) renderLogLines(); else logStatusText();
+}
+
+async function pollLiveLogs(generation) {
+  if (generation !== liveLog.generation || !liveLog.id) return;
+  let delay = 1000;
+  try {
+    const data = await localApi({ op: "log_poll", id: liveLog.id, after: liveLog.last });
+    if (generation !== liveLog.generation) return;
+    acceptLogs(data);
+    if (data.more) delay = 50;
+    else if (!["connecting", "live"].includes(data.status.state)) return;
+  } catch (error) {
+    if (generation !== liveLog.generation) return;
+    liveLog.status = { state: "failed", detail: error.message };
+    logStatusText();
+    return;
+  }
+  liveLog.timer = setTimeout(() => void pollLiveLogs(generation), delay);
+}
+
+async function startLiveLogs(container) {
+  await stopLiveLogs();
+  const generation = liveLog.generation;
+  Object.assign(liveLog, { lines: [], last: 0, pausedAt: null, waiting: 0, hit: -1, status: null, info: null });
+  renderLogLines();
+  try {
+    const data = await localApi({ op: "log_start", target: liveLog.target, resource: logResource(liveLog.row),
+      container: container || null, tail: 200 });
+    if (generation !== liveLog.generation) { void localApi({ op: "log_stop", id: data.id }).catch(() => {}); return; }
+    liveLog.id = data.id;
+    $("log-title").textContent = data.label;
+    $("log-container").value = data.container || "";
+    acceptLogs(data);
+    renderLogLines();
+    liveLog.timer = setTimeout(() => void pollLiveLogs(generation), data.more ? 50 : 1000);
+  } catch (error) {
+    liveLog.status = { state: "failed", detail: error.message };
+    renderLogLines();
+  }
+}
+
+function openLiveLogs(row = selected()) {
+  if (!row || state.kind !== "pods") return;
+  liveLog.row = row;
+  liveLog.target = target();
+  const select = $("log-container");
+  select.replaceChildren(element("option", "", "All containers"));
+  select.firstChild.value = "";
+  for (const container of podContainers(row.raw)) {
+    const option = element("option", "", container.kind === "app" ? container.name : `${container.name} (${container.kind})`);
+    option.value = container.name;
+    select.append(option);
+  }
+  $("log-title").textContent = `${identity(row)} · connecting…`;
+  if (!$("log-dialog").open) $("log-dialog").showModal();
+  $("log-filter").focus();
+  void startLiveLogs(null);
+  $("status").textContent = "Live logs open · the stream stops when the dialog closes";
+}
+
+$("log-container").addEventListener("change", () => void startLiveLogs($("log-container").value));
+$("log-reconnect").addEventListener("click", () => void startLiveLogs($("log-container").value));
+$("log-pause").addEventListener("click", () => liveLog.pausedAt === null ? (pauseLogs(), logStatusText()) : resumeLogs());
+$("log-filter").addEventListener("input", () => { liveLog.hit = -1; renderLogLines(); });
+$("log-search").addEventListener("input", () => { liveLog.hit = -1; renderLogLines(); });
+$("log-search").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); jumpLog(event.shiftKey); } });
+$("log-prev").addEventListener("click", () => jumpLog(true));
+$("log-next").addEventListener("click", () => jumpLog(false));
+for (const id of ["log-wrap", "log-timestamps"]) $(id).addEventListener("change", () => {
+  $("log-body").classList.toggle("wrap", $("log-wrap").checked); renderLogLines();
+});
+$("log-body").addEventListener("wheel", (event) => { if (event.deltaY < 0) { pauseLogs(); logStatusText(); } }, { passive: true });
+$("log-body").addEventListener("keydown", (event) => {
+  if (["ArrowUp", "PageUp", "Home"].includes(event.key)) { pauseLogs(); logStatusText(); }
+  else if (event.key === "End") resumeLogs();
+});
+$("log-close").addEventListener("click", () => $("log-dialog").close());
+$("log-dialog").addEventListener("close", () => {
+  void stopLiveLogs();
+  $("status").textContent = "Live logs closed · kubectl stopped";
+});
 
 async function bootstrap() {
   await loadLocalBootstrap();
@@ -1143,7 +1352,7 @@ $("help").addEventListener("click", () => showText("Keyboard shortcuts", [
   "2 / 3 / 4 / 5    Nodes / Pods / Deployments / Namespaces",
   "↑ ↓ / j k        Select resource", "/                 Filter resources",
   "c / n             Focus context / namespace", "r                 Refresh",
-  "Enter             Inspect / use namespace", "l                 Pod logs",
+  "Enter             Inspect / use namespace", "l                 Live pod logs",
   "x / u / d         Cordon / uncordon / drain node", "Shift+R           Restart deployment",
   "Esc               Close dialog / clear filter", "?                 Shortcuts",
   "", "All mutations require typing the full resource identity.",
@@ -1170,7 +1379,7 @@ document.addEventListener("keydown", (event) => {
   else if (event.key === "r") void refresh();
   else if (event.key === "c") $("context").focus();
   else if (event.key === "n") $("namespace").focus();
-  else if (event.key === "l") void logs();
+  else if (event.key === "l") openLiveLogs();
   else if (event.key === "e") editQuota();
   else if (event.key === "d") confirmAction("drain");
   else if (event.key === "x") confirmAction("cordon");

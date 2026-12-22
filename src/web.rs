@@ -1013,6 +1013,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_logs_stream_without_sensitive_opt_in_and_are_bounded_in_number() {
+        let app = router(options());
+        let token = token(app.clone()).await;
+        let pod = json!({"name":"api-7d9f","namespace":"payments","uid":"u1","status":"","summary":"",
+            "raw":{"kind":"Pod","spec":{"containers":[{"name":"api"},{"name":"proxy"}]}}});
+        let target = json!({"context":"demo-europe","namespace":null});
+        let call = |body: Value| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                let response =
+                    post_at(app, "/api/local", &token, json!({"request": body}), None).await;
+                let status = response.status();
+                let body: Value = serde_json::from_slice(
+                    &to_bytes(response.into_body(), 2_000_000).await.unwrap(),
+                )
+                .unwrap();
+                (status, body)
+            }
+        };
+        let (status, started) = call(json!({"op":"log_start","target":target,"resource":pod,
+            "container":"proxy","tail":3}))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["type"], "log_stream");
+        assert_eq!(started["container"], "proxy");
+        assert_eq!(started["containers"].as_array().unwrap().len(), 2);
+        assert_eq!(started["limits"]["lines"], crate::logstream::MAX_LINES);
+        let id = started["id"].as_str().unwrap().to_owned();
+        let last = started["last"].as_u64().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let (status, polled) = call(json!({"op":"log_poll","id":id,"after":last})).await;
+        assert_eq!(status, StatusCode::OK, "{polled}");
+        let lines = polled["lines"].as_array().unwrap();
+        assert!(!lines.is_empty(), "new lines arrive after the first reply");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["seq"].as_u64().unwrap() > last)
+        );
+        assert!(lines[0]["text"].as_str().unwrap().contains("[DEMO]"));
+        assert_eq!(polled["status"]["state"], "live");
+
+        let (status, refused) = call(json!({"op":"log_start","target":target,"resource":pod,
+            "container":"worker"}))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(refused["error"].as_str().unwrap().contains("not in pod"));
+        let mut ids = vec![id.clone()];
+        for _ in 0..3 {
+            let (status, body) =
+                call(json!({"op":"log_start","target":target,"resource":pod})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            ids.push(body["id"].as_str().unwrap().to_owned());
+        }
+        let (status, full) = call(json!({"op":"log_start","target":target,"resource":pod})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(full["error"].as_str().unwrap().contains("maximum 4"));
+        for id in &ids {
+            let (status, _) = call(json!({"op":"log_stop","id":id})).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, gone) = call(json!({"op":"log_poll","id":id,"after":0})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(gone["error"].as_str().unwrap().contains("open it again"));
+    }
+
+    #[tokio::test]
     async fn rejects_missing_token_and_cross_origin_calls() {
         let app = router(options());
         let local_token = token(app.clone()).await;
