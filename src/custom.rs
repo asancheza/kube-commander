@@ -293,6 +293,12 @@ fn status(raw: &Value) -> String {
     {
         return "Terminating".into();
     }
+    // A failed Job falls through so its condition can explain the reason.
+    if let Some((state, _)) = crate::metrics::inventory_state(raw)
+        && !(raw["kind"] == "Job" && state == "Failed")
+    {
+        return state.into();
+    }
     let conditions = raw
         .pointer("/status/conditions")
         .and_then(Value::as_array)
@@ -328,7 +334,6 @@ fn status(raw: &Value) -> String {
         let name = condition["type"].as_str().unwrap_or("Condition");
         let value = condition["status"].as_str().unwrap_or("Unknown");
         let label = match (name, value) {
-            ("Complete", "True") if raw["kind"] == "Job" => "Succeeded".into(),
             ("Ready", "True") => "Ready".into(),
             ("Ready", "False") => "NotReady".into(),
             ("Ready", "Unknown") => "Unknown".into(),
@@ -357,17 +362,6 @@ fn status(raw: &Value) -> String {
         };
         return format!("{scheduling} · {active} active Jobs");
     }
-    if raw["kind"] == "Job" {
-        for (key, label) in [
-            ("active", "Active pods"),
-            ("failed", "Failed attempts"),
-            ("succeeded", "Succeeded pods"),
-        ] {
-            if let Some(count) = raw["status"][key].as_u64().filter(|count| *count > 0) {
-                return format!("{label}: {count}");
-            }
-        }
-    }
     raw.pointer("/status/phase")
         .and_then(Value::as_str)
         .filter(|phase| !phase.trim().is_empty())
@@ -377,6 +371,9 @@ fn status(raw: &Value) -> String {
 
 fn summary(raw: &Value) -> String {
     let mut details = Vec::new();
+    if let Some((_, Some((ready, desired)))) = crate::metrics::inventory_state(raw) {
+        details.push(format!("{ready}/{desired} ready"));
+    }
     for (label, pointer) in [
         ("resources", "/status/resources"),
         ("limits", "/spec/limits"),
@@ -529,14 +526,13 @@ mod tests {
         assert_eq!(status(&raw), "Suspended · 1 active Jobs");
         raw["spec"]["suspend"] = json!(false);
         assert_eq!(status(&raw), "Schedule enabled · 1 active Jobs");
+        let retrying =
+            json!({"apiVersion":"batch/v1","kind":"Job","status":{"failed":2,"active":1}});
+        assert_eq!(status(&retrying), "Active");
+        assert!(summary(&retrying).contains("status.failed: 2"));
         assert_eq!(
-            status(&json!({"kind":"Job","status":{"failed":2,"active":1}})),
-            "Active pods: 1"
-        );
-        assert_eq!(
-            status(
-                &json!({"kind":"Job","status":{"conditions":[{"type":"Complete","status":"True"}]}})
-            ),
+            status(&json!({"apiVersion":"batch/v1","kind":"Job",
+                "status":{"conditions":[{"type":"Complete","status":"True","reason":"CompletionsReached"}]}})),
             "Succeeded"
         );
     }
@@ -697,6 +693,141 @@ mod tests {
             })),
             "Terminating"
         );
+    }
+
+    /// Lists opened from an Overview card must agree with the card about which
+    /// resources need attention.
+    #[test]
+    fn built_in_inventory_status_and_health_match_the_overview_cards() {
+        use crate::metrics;
+        let ty = |group: &str, plural: &str, kind: &str| Type {
+            group: group.into(),
+            version: "v1".into(),
+            plural: plural.into(),
+            kind: kind.into(),
+            namespaced: kind != "PersistentVolume",
+        };
+        let condition =
+            |kind: &str| json!({"status":{"conditions":[{"type":kind,"status":"True"}]}});
+        let phase = |phase: &str| json!({"status":{"phase":phase}});
+        // Each case: raw spec/status, expected status, whether it needs attention.
+        let check = |ty: &Type,
+                     cases: Vec<(Value, &str, bool)>,
+                     attention: &dyn Fn(&Value) -> usize| {
+            let list = json!({"items": cases.iter().enumerate().map(|(index, (raw, _, _))| {
+                let mut raw = raw.clone();
+                raw["metadata"] = json!({"name":format!("item-{index}"),"uid":format!("uid-{index}")});
+                if ty.namespaced {
+                    raw["metadata"]["namespace"] = json!("apps");
+                }
+                raw
+            }).collect::<Vec<_>>()});
+            let rows = rows(ty, list.clone()).unwrap();
+            for (row, (_, status, needs_attention)) in rows.iter().zip(&cases) {
+                assert_eq!(row.status, *status, "{} {}", ty.kind, row.raw);
+                assert_eq!(row.healthy(), !needs_attention, "{} {status}", ty.kind);
+            }
+            assert_eq!(
+                rows.iter().filter(|row| !row.healthy()).count(),
+                attention(&list),
+                "{} list disagrees with its card",
+                ty.kind
+            );
+        };
+        let replicas = || {
+            vec![
+                (
+                    json!({"spec":{"replicas":3},"status":{"readyReplicas":3}}),
+                    "Ready",
+                    false,
+                ),
+                (
+                    json!({"spec":{"replicas":3},"status":{"readyReplicas":2}}),
+                    "Degraded",
+                    true,
+                ),
+                (json!({"spec":{"replicas":0}}), "Idle", false),
+                (json!({"spec":{},"status":{}}), "Degraded", true),
+            ]
+        };
+        check(
+            &ty("apps", "statefulsets", "StatefulSet"),
+            replicas(),
+            &|v| metrics::statefulset_summary(v).unwrap().degraded,
+        );
+        check(&ty("apps", "replicasets", "ReplicaSet"), replicas(), &|v| {
+            metrics::replicaset_summary(v).unwrap().degraded
+        });
+        check(
+            &ty("apps", "daemonsets", "DaemonSet"),
+            vec![
+                (
+                    json!({"status":{"desiredNumberScheduled":2,"numberReady":2}}),
+                    "Ready",
+                    false,
+                ),
+                (
+                    json!({"status":{"desiredNumberScheduled":2,"numberReady":1}}),
+                    "Degraded",
+                    true,
+                ),
+                (
+                    json!({"status":{"desiredNumberScheduled":0}}),
+                    "Idle",
+                    false,
+                ),
+            ],
+            &|v| metrics::daemonset_summary(v).unwrap().degraded,
+        );
+        check(
+            &ty("batch", "jobs", "Job"),
+            vec![
+                (json!({"status":{"active":1}}), "Active", false),
+                (json!({"spec":{"suspend":true}}), "Suspended", false),
+                (condition("Complete"), "Succeeded", false),
+                (condition("Failed"), "Failed=True", true),
+            ],
+            &|v| metrics::job_summary(v).unwrap().failed,
+        );
+        let mut in_use = phase("Bound");
+        in_use["status"]["conditions"] =
+            json!([{"type":"Unused","status":"False","reason":"PodUsingPVC"}]);
+        check(
+            &ty("", "persistentvolumeclaims", "PersistentVolumeClaim"),
+            vec![
+                (in_use, "Bound", false),
+                (phase("Pending"), "Pending", true),
+                (phase("Lost"), "Lost", true),
+                (json!({}), "Pending", true),
+            ],
+            &|v| {
+                let claims = metrics::claim_summary(v).unwrap();
+                claims.pending + claims.lost
+            },
+        );
+        check(
+            &ty("", "persistentvolumes", "PersistentVolume"),
+            vec![
+                (phase("Bound"), "Bound", false),
+                (phase("Available"), "Available", false),
+                (phase("Released"), "Released", false),
+                (phase("Failed"), "Failed", true),
+            ],
+            &|v| metrics::volume_summary(v).unwrap().failed,
+        );
+
+        let sts = json!({"apiVersion":"apps/v1","kind":"StatefulSet","spec":{"replicas":3},"status":{"readyReplicas":2}});
+        assert!(summary(&sts).starts_with("2/3 ready"));
+        let deleting = json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"deletionTimestamp":"2026-12-01T10:00:00Z"}});
+        assert_eq!(status(&deleting), "Terminating");
+        // A custom resource that reuses a built-in kind or phase is unaffected.
+        let custom = rows(
+            &ty("example.io", "jobs", "Job"),
+            json!({"items":[{"metadata":{"name":"a","uid":"a","namespace":"apps"},"status":{"phase":"Released"}}]}),
+        )
+        .unwrap();
+        assert_eq!(custom[0].status, "Released");
+        assert!(!custom[0].healthy());
     }
 
     #[test]

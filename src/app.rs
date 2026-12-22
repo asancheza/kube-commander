@@ -9,6 +9,34 @@ use crate::{
     model::{Kind, Resource},
 };
 
+/// Overview cards that open a resource list, in Left/Right selection order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardCard {
+    Nodes,
+    Pods,
+    Deployments,
+    StatefulSets,
+    DaemonSets,
+    ReplicaSets,
+    Jobs,
+    VolumeClaims,
+    Volumes,
+}
+
+impl DashboardCard {
+    pub const ALL: [Self; 9] = [
+        Self::Nodes,
+        Self::Pods,
+        Self::Deployments,
+        Self::StatefulSets,
+        Self::DaemonSets,
+        Self::ReplicaSets,
+        Self::Jobs,
+        Self::VolumeClaims,
+        Self::Volumes,
+    ];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Overview,
@@ -1381,6 +1409,30 @@ impl App {
             .min(self.visible().len().saturating_sub(1));
     }
 
+    pub fn dashboard_card(&self) -> Option<DashboardCard> {
+        DashboardCard::ALL.get(self.dashboard_selected?).copied()
+    }
+
+    /// Open the resource list behind an Overview card in the current scope.
+    fn open_dashboard_card(&mut self, card: DashboardCard) {
+        let plural = match card {
+            DashboardCard::Nodes => return self.switch_kind(Kind::Nodes),
+            DashboardCard::Pods => return self.switch_kind(Kind::Pods),
+            DashboardCard::Deployments => return self.switch_kind(Kind::Deployments),
+            DashboardCard::StatefulSets => "statefulsets",
+            DashboardCard::DaemonSets => "daemonsets",
+            DashboardCard::ReplicaSets => "replicasets",
+            DashboardCard::Jobs => "jobs",
+            DashboardCard::VolumeClaims => "persistentvolumeclaims",
+            DashboardCard::Volumes => "persistentvolumes",
+        };
+        let resource_type = Self::explorer_types()
+            .into_iter()
+            .find(|ty| ty.plural == plural)
+            .expect("Every dashboard card has a built-in explorer type");
+        self.open_type(resource_type);
+    }
+
     fn switch_kind(&mut self, kind: Kind) {
         if self.busy || (self.kind == kind && self.view == View::Resources) {
             return;
@@ -1849,6 +1901,9 @@ impl App {
                 "CustomResourceDefinition",
                 false,
             ),
+            ("apps", "v1", "statefulsets", "StatefulSet", true),
+            ("apps", "v1", "daemonsets", "DaemonSet", true),
+            ("apps", "v1", "replicasets", "ReplicaSet", true),
             ("batch", "v1", "jobs", "Job", true),
             ("batch", "v1", "cronjobs", "CronJob", true),
             ("", "v1", "services", "Service", true),
@@ -2589,10 +2644,17 @@ impl App {
                 self.browse_custom()
             }
             KeyCode::Right if self.view == View::Overview => {
-                self.dashboard_selected = Some(self.dashboard_selected.map_or(0, |n| (n + 1) % 3))
+                self.dashboard_selected = Some(
+                    self.dashboard_selected
+                        .map_or(0, |n| (n + 1) % DashboardCard::ALL.len()),
+                )
             }
             KeyCode::Left if self.view == View::Overview => {
-                self.dashboard_selected = Some(self.dashboard_selected.map_or(2, |n| (n + 2) % 3))
+                let last = DashboardCard::ALL.len() - 1;
+                self.dashboard_selected = Some(
+                    self.dashboard_selected
+                        .map_or(last, |n| (n + last) % DashboardCard::ALL.len()),
+                )
             }
             KeyCode::Right if matches!(self.view, View::Resources | View::Events | View::Rbac) => {
                 self.inspector_focused = true
@@ -2795,10 +2857,9 @@ impl App {
                     && self.dashboard_selected.is_some()
                     && !self.busy =>
             {
-                self.switch_kind(
-                    [Kind::Nodes, Kind::Pods, Kind::Deployments]
-                        [self.dashboard_selected.unwrap_or(0)],
-                );
+                if let Some(card) = self.dashboard_card() {
+                    self.open_dashboard_card(card);
+                }
             }
             KeyCode::Enter if self.view == View::Overview => {
                 if let Some(group) = self.warning_groups().get(self.selected) {
@@ -3948,6 +4009,62 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn every_dashboard_card_opens_its_resource_list_in_scope() {
+        let destinations = [
+            "nodes",
+            "pods",
+            "deployments",
+            "statefulsets",
+            "daemonsets",
+            "replicasets",
+            "jobs",
+            "persistentvolumeclaims",
+            "persistentvolumes",
+        ];
+        assert_eq!(destinations.len(), DashboardCard::ALL.len());
+        for (index, plural) in destinations.into_iter().enumerate() {
+            let mut app = App::new(None, true, Some("payments".into()));
+            app.start(Some("demo-europe".into()));
+            for _ in 0..=index {
+                press(&mut app, KeyCode::Right);
+            }
+            assert_eq!(app.dashboard_selected, Some(index));
+            press(&mut app, KeyCode::Enter);
+            assert!(app.view == View::Resources, "{plural}");
+            assert_eq!(app.target.namespace.as_deref(), Some("payments"));
+            match app.kind {
+                Kind::Custom => assert_eq!(app.custom_type.plural, plural),
+                kind => assert_eq!(format!("{kind:?}").to_lowercase(), plural),
+            }
+        }
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.dashboard_card(), Some(DashboardCard::Volumes));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.dashboard_card(), Some(DashboardCard::Nodes));
+    }
+
+    #[test]
+    fn demo_controller_lists_match_their_dashboard_counts() {
+        for namespace in [None, Some("payments".to_string())] {
+            for card in [3, 4] {
+                let mut app = App::new(None, true, namespace.clone());
+                app.start(Some("demo-europe".into()));
+                let overview = app.overview.as_ref().unwrap();
+                let total = if card == 3 {
+                    overview.statefulsets.data().unwrap().total
+                } else {
+                    overview.daemonsets.data().unwrap().total
+                };
+                app.dashboard_selected = Some(card);
+                press(&mut app, KeyCode::Enter);
+                assert_eq!(app.rows.len(), total);
+            }
+        }
     }
 
     #[test]

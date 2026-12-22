@@ -526,6 +526,16 @@ pub fn action_args(
 fn demo_explorer(ty: &crate::custom::Type, namespace: Option<&str>) -> Result<Vec<Resource>> {
     use serde_json::json;
     let ns = namespace.unwrap_or("default");
+    let shared = match ty.kind.as_str() {
+        "StatefulSet" => Some(metrics::demo_statefulsets()),
+        "DaemonSet" => Some(metrics::demo_daemonsets()),
+        _ => None,
+    };
+    if let Some(list) = shared {
+        let mut rows = crate::custom::rows(ty, list)?;
+        rows.retain(|row| namespace.is_none() || row.namespace.as_deref() == namespace);
+        return Ok(rows);
+    }
     let items = match ty.kind.as_str() {
         "CustomResourceDefinition" => crate::custom::demo_types().iter().map(|item| json!({
             "metadata":{"name":format!("{}.{}",item.plural,item.group),"uid":format!("demo-crd-{}",item.plural)},

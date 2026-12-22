@@ -596,6 +596,42 @@ fn count(value: &Value, pointer: &str) -> usize {
         .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
+/// The state of one built-in controller, Job or volume, by the same rules the
+/// Overview cards count with, plus its (ready, desired) replicas if it has any.
+/// `None` for every other type, including custom resources with the same kind.
+pub fn inventory_state(item: &Value) -> Option<(&'static str, Option<(usize, usize)>)> {
+    let (desired, ready) = match (item["apiVersion"].as_str()?, item["kind"].as_str()?) {
+        ("apps/v1", "StatefulSet" | "ReplicaSet") => workload_replicas(item),
+        ("apps/v1", "DaemonSet") => daemon_replicas(item),
+        ("batch/v1", "Job") => return Some((job_state(item), None)),
+        ("v1", "PersistentVolumeClaim") => return Some((claim_state(item), None)),
+        ("v1", "PersistentVolume") => return Some((volume_state(item), None)),
+        _ => return None,
+    };
+    Some((replica_state(desired, ready), Some((ready, desired))))
+}
+
+fn replica_state(desired: usize, ready: usize) -> &'static str {
+    if desired == 0 {
+        "Idle"
+    } else if ready >= desired {
+        "Ready"
+    } else {
+        "Degraded"
+    }
+}
+
+fn workload_replicas(item: &Value) -> (usize, usize) {
+    (desired_replicas(item), count(item, "/status/readyReplicas"))
+}
+
+fn daemon_replicas(item: &Value) -> (usize, usize) {
+    (
+        count(item, "/status/desiredNumberScheduled"),
+        count(item, "/status/numberReady"),
+    )
+}
+
 fn replica_summary(
     value: &Value,
     desired_and_ready: impl Fn(&Value) -> (usize, usize),
@@ -604,12 +640,10 @@ fn replica_summary(
     for item in items(value)? {
         let (desired, ready) = desired_and_ready(item);
         summary.total += 1;
-        if desired == 0 {
-            summary.idle += 1;
-        } else if ready >= desired {
-            summary.ready += 1;
-        } else {
-            summary.degraded += 1;
+        match replica_state(desired, ready) {
+            "Idle" => summary.idle += 1,
+            "Ready" => summary.ready += 1,
+            _ => summary.degraded += 1,
         }
     }
     Ok(summary)
@@ -623,24 +657,15 @@ fn desired_replicas(item: &Value) -> usize {
 }
 
 pub fn statefulset_summary(value: &Value) -> Result<ReplicaSummary> {
-    replica_summary(value, |item| {
-        (desired_replicas(item), count(item, "/status/readyReplicas"))
-    })
+    replica_summary(value, workload_replicas)
 }
 
 pub fn replicaset_summary(value: &Value) -> Result<ReplicaSummary> {
-    replica_summary(value, |item| {
-        (desired_replicas(item), count(item, "/status/readyReplicas"))
-    })
+    replica_summary(value, workload_replicas)
 }
 
 pub fn daemonset_summary(value: &Value) -> Result<ReplicaSummary> {
-    replica_summary(value, |item| {
-        (
-            count(item, "/status/desiredNumberScheduled"),
-            count(item, "/status/numberReady"),
-        )
-    })
+    replica_summary(value, daemon_replicas)
 }
 
 fn has_condition(item: &Value, kinds: &[&str]) -> bool {
@@ -653,18 +678,27 @@ fn has_condition(item: &Value, kinds: &[&str]) -> bool {
         })
 }
 
+fn job_state(item: &Value) -> &'static str {
+    if has_condition(item, &["Failed", "FailureTarget"]) {
+        "Failed"
+    } else if has_condition(item, &["Complete", "SuccessCriteriaMet"]) {
+        "Succeeded"
+    } else if item.pointer("/spec/suspend") == Some(&Value::Bool(true)) {
+        "Suspended"
+    } else {
+        "Active"
+    }
+}
+
 pub fn job_summary(value: &Value) -> Result<JobSummary> {
     let mut summary = JobSummary::default();
     for item in items(value)? {
         summary.total += 1;
-        if has_condition(item, &["Failed", "FailureTarget"]) {
-            summary.failed += 1;
-        } else if has_condition(item, &["Complete", "SuccessCriteriaMet"]) {
-            summary.succeeded += 1;
-        } else if item.pointer("/spec/suspend") == Some(&Value::Bool(true)) {
-            summary.suspended += 1;
-        } else {
-            summary.active += 1;
+        match job_state(item) {
+            "Failed" => summary.failed += 1,
+            "Succeeded" => summary.succeeded += 1,
+            "Suspended" => summary.suspended += 1,
+            _ => summary.active += 1,
         }
     }
     Ok(summary)
@@ -676,14 +710,32 @@ fn phase(item: &Value) -> &str {
         .unwrap_or("")
 }
 
+fn claim_state(item: &Value) -> &'static str {
+    match phase(item) {
+        "Bound" => "Bound",
+        "Lost" => "Lost",
+        // A claim that has not been bound yet may report no phase.
+        _ => "Pending",
+    }
+}
+
+fn volume_state(item: &Value) -> &'static str {
+    match phase(item) {
+        "Bound" => "Bound",
+        "Available" => "Available",
+        "Released" => "Released",
+        "Failed" => "Failed",
+        _ => "Pending",
+    }
+}
+
 pub fn claim_summary(value: &Value) -> Result<ClaimSummary> {
     let mut summary = ClaimSummary::default();
     for item in items(value)? {
         summary.total += 1;
-        match phase(item) {
+        match claim_state(item) {
             "Bound" => summary.bound += 1,
             "Lost" => summary.lost += 1,
-            // A claim that has not been bound yet may report no phase.
             _ => summary.pending += 1,
         }
     }
@@ -694,7 +746,7 @@ pub fn volume_summary(value: &Value) -> Result<VolumeSummary> {
     let mut summary = VolumeSummary::default();
     for item in items(value)? {
         summary.total += 1;
-        match phase(item) {
+        match volume_state(item) {
             "Bound" => summary.bound += 1,
             "Available" => summary.available += 1,
             "Released" => summary.released += 1,
@@ -749,6 +801,22 @@ pub fn namespace_usage(pods: &[Usage]) -> Vec<Usage> {
     groups
 }
 
+/// Synthetic StatefulSets shared by the Overview card and the list it opens.
+pub fn demo_statefulsets() -> Value {
+    json!({"items":[
+        {"metadata":{"name":"ledger-db","namespace":"payments","uid":"demo-sts-ledger"},"spec":{"replicas":3},"status":{"readyReplicas":2}},
+        {"metadata":{"name":"cache","namespace":"default","uid":"demo-sts-cache"},"spec":{"replicas":1},"status":{"readyReplicas":1}}
+    ]})
+}
+
+/// Synthetic DaemonSets shared by the Overview card and the list it opens.
+pub fn demo_daemonsets() -> Value {
+    json!({"items":[
+        {"metadata":{"name":"kube-proxy","namespace":"kube-system","uid":"demo-ds-proxy"},"status":{"desiredNumberScheduled":2,"numberReady":2}},
+        {"metadata":{"name":"node-exporter","namespace":"kube-system","uid":"demo-ds-exporter"},"status":{"desiredNumberScheduled":2,"numberReady":2}}
+    ]})
+}
+
 pub fn demo_overview(namespace: Option<&str>) -> Overview {
     let mut node_items: Vec<Value> = demo_resources(Kind::Nodes, None)
         .into_iter()
@@ -770,14 +838,8 @@ pub fn demo_overview(namespace: Option<&str>) -> Overview {
     let pods = json!({"items":demo_resources(Kind::Pods, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
     let deployments = json!({"items":demo_resources(Kind::Deployments, namespace).into_iter().map(|r|r.raw).collect::<Vec<_>>()});
     let in_scope = |list: Value| json!({"items":items(&list).expect("demo list").iter().filter(|item| namespace.is_none() || item["metadata"]["namespace"].as_str() == namespace).collect::<Vec<_>>()});
-    let statefulsets = in_scope(json!({"items":[
-        {"metadata":{"name":"ledger-db","namespace":"payments"},"spec":{"replicas":3},"status":{"readyReplicas":2}},
-        {"metadata":{"name":"cache","namespace":"default"},"spec":{"replicas":1},"status":{"readyReplicas":1}}
-    ]}));
-    let daemonsets = in_scope(json!({"items":[
-        {"metadata":{"name":"kube-proxy","namespace":"kube-system"},"status":{"desiredNumberScheduled":2,"numberReady":2}},
-        {"metadata":{"name":"node-exporter","namespace":"kube-system"},"status":{"desiredNumberScheduled":2,"numberReady":2}}
-    ]}));
+    let statefulsets = in_scope(demo_statefulsets());
+    let daemonsets = in_scope(demo_daemonsets());
     let replicasets = in_scope(json!({"items":[
         {"metadata":{"name":"gateway-7cf8d","namespace":"default"},"spec":{"replicas":2},"status":{"readyReplicas":2}},
         {"metadata":{"name":"gateway-5b21a","namespace":"default"},"spec":{"replicas":0},"status":{}},
