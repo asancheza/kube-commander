@@ -149,7 +149,7 @@ Missing default configuration files are optional; a missing explicitly supplied 
 | Custom links | Personal/global/context bookmarks, loaded HTTPProxy links, and explicit opening |
 | Utility pods | BusyBox/Netshoot presets, create-only operations and attached managed sessions |
 
-The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Left/Right selects a health card; Enter opens its resource list. Up/Down selects a warning group; Enter opens that warning. Web cards have direct resource-list buttons. Each warning-group count describes the latest-20 sample, not historical cluster totals; F3 opens the full snapshot.
+The TUI Overview uses health cards, capacity bars, and events grouped by reason/namespace. Left/Right moves through the Nodes, Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, PVC and PV summaries; Enter opens the selected one's resource list in the current namespace scope (Nodes and PVs are cluster-wide). Up/Down selects a warning group; Enter opens that warning. Web cards have direct resource-list buttons; controller and storage lists open in the API explorer. Each warning-group count describes the latest-20 sample, not historical cluster totals; F3 opens the full snapshot.
 
 ### Events and RBAC explorers
 

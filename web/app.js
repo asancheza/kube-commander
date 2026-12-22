@@ -86,7 +86,10 @@ const state = {
 const identity = (r) => r.namespace ? `${r.namespace}/${r.name}` : r.name;
 const target = () => ({ context: state.context, namespace: state.namespace });
 const selected = () => state.rows.find((row) => row.uid === state.selected);
-const healthy = (r) => ["Ready", "Running", "Succeeded", "Available", "Active", "Synced / Healthy", "UpToDate", "Normal", "Granted"].includes(r.status);
+// Keep in step with Resource::healthy in model.rs.
+const inventoryKinds = ["apps/v1/StatefulSet", "apps/v1/DaemonSet", "apps/v1/ReplicaSet", "batch/v1/Job", "v1/PersistentVolumeClaim", "v1/PersistentVolume"];
+const healthy = (r) => ["Ready", "Running", "Succeeded", "Available", "Active", "Synced / Healthy", "UpToDate", "Normal", "Granted"].includes(r.status) ||
+  (["Idle", "Suspended", "Bound", "Released"].includes(r.status) && inventoryKinds.includes(`${r.raw?.apiVersion}/${r.raw?.kind}`));
 const resourceRef = (r) => ({ name: r.name, namespace: r.namespace, uid: r.uid, status: "", summary: "", raw: {} });
 
 function visible() {
@@ -520,6 +523,9 @@ function renderTelemetry() {
     const sources=[data.statefulsets,data.daemonsets,data.replicasets,data.jobs,data.volume_claims,data.volumes];
     [...inventory.children].forEach((card,index)=>{
       if (isAvailable(sources[index]) && attention[index](sources[index].data)) card.classList.add("metric-attention");
+      const button=element("button","button secondary",`Open ${dashboardTypes[index].kind}s`);
+      button.addEventListener("click",()=>openType(dashboardTypes[index]));
+      card.append(button);
     });
     root.append(inventory);
     const components=element("section","metric-card");
@@ -1416,6 +1422,22 @@ async function loadLocalBootstrap() {
 }
 const typeLabel=(ty)=>`${ty.kind} · ${ty.group?`${ty.plural}.${ty.group}`:ty.plural} · ${ty.version}${ty.namespaced?"":" · cluster-scoped"}`;
 const typeKey=(ty)=>`${ty.group}/${ty.version}/${ty.plural}`;
+// Types behind the Overview's controller and storage cards, in card order. The
+// explorer always offers them, so a card opens even when discovery fails.
+const dashboardTypes=[
+  {group:"apps",version:"v1",plural:"statefulsets",kind:"StatefulSet",namespaced:true},
+  {group:"apps",version:"v1",plural:"daemonsets",kind:"DaemonSet",namespaced:true},
+  {group:"apps",version:"v1",plural:"replicasets",kind:"ReplicaSet",namespaced:true},
+  {group:"batch",version:"v1",plural:"jobs",kind:"Job",namespaced:true},
+  {group:"",version:"v1",plural:"persistentvolumeclaims",kind:"PersistentVolumeClaim",namespaced:true},
+  {group:"",version:"v1",plural:"persistentvolumes",kind:"PersistentVolume",namespaced:false},
+];
+function openType(ty) {
+  if (state.busy) return;
+  state.customType=ty;
+  $("type-search").value="";$("resource-type").value="";populateTypes();
+  void switchKind("explorer");
+}
 
 function populateTypes() {
   const previous=$("resource-type").value || (state.customType?typeKey(state.customType):"");
@@ -1431,10 +1453,12 @@ function populateTypes() {
 async function discoverTypes() {
   const data=await api({op:"discover_types",target:target()});
   if (data.type!=="types") throw new Error("Unexpected API discovery response");
-  state.types=data.types;state.discoveryContext=data.context||state.context;
+  state.types=[...data.types,...dashboardTypes.filter(ty=>!data.types.some(found=>typeKey(found)===typeKey(ty)))];
+  // Retry discovery on the next refresh if it failed.
+  state.discoveryContext=data.error?null:data.context||state.context;
   if (state.customType) state.customType=state.types.find(ty=>typeKey(ty)===typeKey(state.customType))||null;
   populateTypes();
-  $("type-evidence").textContent=`${state.types.length} discovered types · ${data.context||state.context}${data.error?` · PARTIAL / unavailable: ${data.error}`:""}`;
+  $("type-evidence").textContent=`${data.types.length} discovered types · ${data.context||state.context}${data.error?` · PARTIAL / unavailable: ${data.error}`:""}`;
   if (data.error) notice(data.error,true);
 }
 $("type-search").addEventListener("input",populateTypes);

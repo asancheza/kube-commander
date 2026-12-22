@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{App, Modal, View},
+    app::{App, DashboardCard, Modal, View},
     metrics::{
         Availability, ClaimSummary, JobSummary, Overview, ReplicaSummary, Usage, VolumeSummary,
         namespace_usage,
@@ -418,10 +418,10 @@ fn draw_area(frame: &mut Frame, app: &App, area: Rect, focused: bool, compact: b
         let configured = app.configured_view();
         let visible = app.visible();
         let rows = visible.iter().map(|resource| {
-            let color = match resource.status.as_str() {
-                "Ready" | "Running" | "Succeeded" | "Available" | "Active" | "Synced / Healthy"
-                | "UpToDate" | "Normal" | "Granted" => Color::Rgb(126, 223, 167),
-                _ => ORANGE,
+            let color = if resource.healthy() {
+                Color::Rgb(126, 223, 167)
+            } else {
+                ORANGE
             };
             let mut cells = if let Some(view) = configured {
                 view.columns
@@ -1073,6 +1073,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         frame,
         app,
         cards[0],
+        DashboardCard::Nodes,
         " ◈ NODES · cluster-wide ",
         &overview.nodes,
         |d| {
@@ -1087,6 +1088,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         frame,
         app,
         cards[1],
+        DashboardCard::Pods,
         " ▣ PODS · workload scope ",
         &overview.pods,
         |d| {
@@ -1104,6 +1106,7 @@ fn draw_overview(frame: &mut Frame, app: &App, mut area: Rect) {
         frame,
         app,
         cards[2],
+        DashboardCard::Deployments,
         " ⧉ DEPLOYMENTS ",
         &overview.deployments,
         |d| {
@@ -1324,22 +1327,60 @@ fn draw_inventory(frame: &mut Frame, app: &App, overview: &Overview, area: Rect)
         .spacing(1)
         .split(area);
     let controllers = vec![
-        inventory_line(app, "StatefulSets", &overview.statefulsets, replica_text),
-        inventory_line(app, "DaemonSets", &overview.daemonsets, replica_text),
-        inventory_line(app, "ReplicaSets", &overview.replicasets, replica_text),
-        inventory_line(app, "Jobs", &overview.jobs, job_text),
+        inventory_line(
+            app,
+            DashboardCard::StatefulSets,
+            "StatefulSets",
+            &overview.statefulsets,
+            replica_text,
+        ),
+        inventory_line(
+            app,
+            DashboardCard::DaemonSets,
+            "DaemonSets",
+            &overview.daemonsets,
+            replica_text,
+        ),
+        inventory_line(
+            app,
+            DashboardCard::ReplicaSets,
+            "ReplicaSets",
+            &overview.replicasets,
+            replica_text,
+        ),
+        inventory_line(app, DashboardCard::Jobs, "Jobs", &overview.jobs, job_text),
     ];
     let storage = vec![
-        inventory_line(app, "PVCs", &overview.volume_claims, claim_text),
-        inventory_line(app, "PVs", &overview.volumes, volume_text),
+        inventory_line(
+            app,
+            DashboardCard::VolumeClaims,
+            "PVCs",
+            &overview.volume_claims,
+            claim_text,
+        ),
+        inventory_line(
+            app,
+            DashboardCard::Volumes,
+            "PVs",
+            &overview.volumes,
+            volume_text,
+        ),
         Line::styled(" PVs are cluster-wide", Style::default().fg(MUTED)),
     ];
     frame.render_widget(
-        Paragraph::new(controllers).block(block(" ▦ CONTROLLERS · workload scope ")),
+        Paragraph::new(controllers).block(dashboard_block(
+            app,
+            " ▦ CONTROLLERS · workload scope ",
+            &DashboardCard::ALL[3..7],
+        )),
         halves[0],
     );
     frame.render_widget(
-        Paragraph::new(storage).block(block(" ▤ STORAGE ")),
+        Paragraph::new(storage).block(dashboard_block(
+            app,
+            " ▤ STORAGE ",
+            &DashboardCard::ALL[7..],
+        )),
         halves[1],
     );
 }
@@ -1348,12 +1389,42 @@ fn draw_inventory(frame: &mut Frame, app: &App, overview: &Overview, area: Rect)
 /// short for [`draw_inventory`].
 fn draw_inventory_strip(frame: &mut Frame, app: &App, overview: &Overview, area: Rect) {
     let segments = [
-        summary_span(app, "STS", &overview.statefulsets, replica_short),
-        summary_span(app, "DS", &overview.daemonsets, replica_short),
-        summary_span(app, "RS", &overview.replicasets, replica_short),
-        summary_span(app, "Jobs", &overview.jobs, job_short),
-        summary_span(app, "PVC", &overview.volume_claims, claim_short),
-        summary_span(app, "PV", &overview.volumes, volume_short),
+        strip_segment(
+            app,
+            DashboardCard::StatefulSets,
+            "STS",
+            &overview.statefulsets,
+            replica_short,
+        ),
+        strip_segment(
+            app,
+            DashboardCard::DaemonSets,
+            "DS",
+            &overview.daemonsets,
+            replica_short,
+        ),
+        strip_segment(
+            app,
+            DashboardCard::ReplicaSets,
+            "RS",
+            &overview.replicasets,
+            replica_short,
+        ),
+        strip_segment(app, DashboardCard::Jobs, "Jobs", &overview.jobs, job_short),
+        strip_segment(
+            app,
+            DashboardCard::VolumeClaims,
+            "PVC",
+            &overview.volume_claims,
+            claim_short,
+        ),
+        strip_segment(
+            app,
+            DashboardCard::Volumes,
+            "PV",
+            &overview.volumes,
+            volume_short,
+        ),
     ];
     let mut spans = Vec::new();
     for (index, segment) in segments.into_iter().enumerate() {
@@ -1363,8 +1434,10 @@ fn draw_inventory_strip(frame: &mut Frame, app: &App, overview: &Overview, area:
         spans.extend(segment);
     }
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).block(block(
+        Paragraph::new(Line::from(spans)).block(dashboard_block(
+            app,
             " ▦ CONTROLLERS & STORAGE · ready / bound · enlarge for detail ",
+            &DashboardCard::ALL[3..],
         )),
         area,
     );
@@ -1375,10 +1448,10 @@ fn draw_inventory_strip(frame: &mut Frame, app: &App, overview: &Overview, area:
 /// width; the key hint stays on the last row either way.
 fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area: Rect) {
     let muted = Style::default().fg(MUTED);
-    let summaries: Vec<(&str, Vec<Span<'static>>)> = vec![
+    let summaries: [(&str, Span<'static>); DashboardCard::ALL.len()] = [
         (
             "Nodes",
-            summary_span(app, "", &overview.nodes, |d| {
+            summary_span(app, &overview.nodes, |d| {
                 (
                     format!("{}/{} Ready", d.ready, d.total),
                     d.ready < d.total || d.cordoned > 0,
@@ -1387,7 +1460,7 @@ fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area
         ),
         (
             "Pods",
-            summary_span(app, "", &overview.pods, |d| {
+            summary_span(app, &overview.pods, |d| {
                 (
                     format!("{} total · {} unhealthy", d.total, d.unhealthy),
                     d.unhealthy > 0,
@@ -1396,7 +1469,7 @@ fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area
         ),
         (
             "Deployments",
-            summary_span(app, "", &overview.deployments, |d| {
+            summary_span(app, &overview.deployments, |d| {
                 (
                     format!("{} total · {} progressing", d.total, d.progressing),
                     d.progressing > 0,
@@ -1405,41 +1478,45 @@ fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area
         ),
         (
             "StatefulSets",
-            summary_span(app, "", &overview.statefulsets, replica_text),
+            summary_span(app, &overview.statefulsets, replica_text),
         ),
         (
             "DaemonSets",
-            summary_span(app, "", &overview.daemonsets, replica_text),
+            summary_span(app, &overview.daemonsets, replica_text),
         ),
         (
             "ReplicaSets",
-            summary_span(app, "", &overview.replicasets, replica_text),
+            summary_span(app, &overview.replicasets, replica_text),
         ),
-        ("Jobs", summary_span(app, "", &overview.jobs, job_text)),
+        ("Jobs", summary_span(app, &overview.jobs, job_text)),
         (
             "PVCs",
-            summary_span(app, "", &overview.volume_claims, claim_text),
+            summary_span(app, &overview.volume_claims, claim_text),
         ),
-        ("PVs", summary_span(app, "", &overview.volumes, volume_text)),
+        ("PVs", summary_span(app, &overview.volumes, volume_text)),
     ];
     let rows = usize::from(area.height.saturating_sub(2));
     let width = usize::from(area.width.saturating_sub(2));
-    let hint = Line::styled("i components · F3 snapshot · 6 Metrics", muted);
+    let hint = Line::styled(
+        "←→ choose · Enter open · i components · F3 snapshot · 6 Metrics",
+        muted,
+    );
     let title = Line::styled("OVERVIEW · enlarge terminal for dashboard cards", muted);
     let mut lines = if rows >= summaries.len() + 3 {
         let mut lines = vec![title];
-        for (label, value) in summaries {
-            let mut spans = vec![Span::styled(format!(" {label:<13}"), muted)];
-            spans.extend(value);
+        for (card, (label, value)) in DashboardCard::ALL.into_iter().zip(summaries) {
+            let mut spans = card_label(app, card, label, 13);
+            spans.insert(0, Span::raw(" "));
+            spans.push(value);
             lines.push(Line::from(spans));
         }
         lines.push(Line::default());
         lines
     } else {
         let mut lines = vec![Line::default()];
-        for (label, value) in summaries {
-            let mut segment = vec![Span::styled(format!("{label} "), muted)];
-            segment.extend(value);
+        for (card, (label, value)) in DashboardCard::ALL.into_iter().zip(summaries) {
+            let mut segment = card_label(app, card, label, label.len() + 1);
+            segment.push(value);
             let segment = Line::from(segment);
             let line = lines.last_mut().expect("Compact overview has a line");
             if line.width() > 0 && line.width() + 3 + segment.width() > width {
@@ -1464,14 +1541,52 @@ fn draw_compact_overview(frame: &mut Frame, app: &App, overview: &Overview, area
     );
 }
 
-/// A summary value (optionally after a muted label) coloured by its state:
-/// a spinner while loading, orange when it needs attention or is unavailable.
-fn summary_span<T>(
+/// A card's border, marked active while one of its entries is selected.
+fn dashboard_block(app: &App, title: &'static str, cards: &[DashboardCard]) -> Block<'static> {
+    let selected = app
+        .dashboard_card()
+        .is_some_and(|card| cards.contains(&card));
+    focused_block(title, selected).title_bottom(Line::styled(
+        " ←→ choose · Enter open ",
+        Style::default().fg(MUTED),
+    ))
+}
+
+/// A summary's label padded to `width`, highlighted while its card is selected.
+fn card_label(app: &App, card: DashboardCard, label: &str, width: usize) -> Vec<Span<'static>> {
+    let style = if app.dashboard_card() == Some(card) {
+        Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default().fg(MUTED)
+    };
+    vec![
+        Span::styled(label.to_string(), style),
+        Span::raw(" ".repeat(width.saturating_sub(label.len()))),
+    ]
+}
+
+/// One labelled summary of the controllers and storage strip.
+fn strip_segment<T>(
     app: &App,
+    card: DashboardCard,
     label: &str,
     section: &Availability<T>,
     render: fn(&T) -> (String, bool),
 ) -> Vec<Span<'static>> {
+    let mut spans = card_label(app, card, label, label.len() + 1);
+    spans.push(summary_span(app, section, render));
+    spans
+}
+
+/// A summary value coloured by its state:
+/// a spinner while loading, orange when it needs attention or is unavailable.
+fn summary_span<T>(
+    app: &App,
+    section: &Availability<T>,
+    render: fn(&T) -> (String, bool),
+) -> Span<'static> {
     let (text, color) = match section.data() {
         Some(data) => {
             let (text, attention) = render(data);
@@ -1484,15 +1599,7 @@ fn summary_span<T>(
         None if section.is_loading() => (format!("{} Loading", spinner(app)), MUTED),
         None => (unavailable(section), ORANGE),
     };
-    let mut spans = Vec::new();
-    if !label.is_empty() {
-        spans.push(Span::styled(
-            format!("{label} "),
-            Style::default().fg(MUTED),
-        ));
-    }
-    spans.push(Span::styled(text, Style::default().fg(color)));
-    spans
+    Span::styled(text, Style::default().fg(color))
 }
 
 fn replica_short(d: &ReplicaSummary) -> (String, bool) {
@@ -1527,15 +1634,14 @@ fn volume_short(d: &VolumeSummary) -> (String, bool) {
 /// counts and whether they need attention.
 fn inventory_line<T>(
     app: &App,
+    card: DashboardCard,
     label: &str,
     section: &Availability<T>,
     render: fn(&T) -> (String, bool),
 ) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!(" {label:<13}"),
-        Style::default().fg(MUTED),
-    )];
-    spans.extend(summary_span(app, "", section, render));
+    let mut spans = card_label(app, card, label, 13);
+    spans.insert(0, Span::raw(" "));
+    spans.push(summary_span(app, section, render));
     Line::from(spans)
 }
 
@@ -1605,6 +1711,7 @@ fn stat_card<T>(
     frame: &mut Frame,
     app: &App,
     area: Rect,
+    card: DashboardCard,
     title: &'static str,
     section: &Availability<T>,
     render: impl FnOnce(&T) -> (String, String, bool),
@@ -1643,18 +1750,7 @@ fn stat_card<T>(
     frame.render_widget(
         Paragraph::new(lines)
             .alignment(ratatui::layout::Alignment::Center)
-            .block({
-                let index = if title.contains("NODES") {
-                    0
-                } else if title.contains("PODS") {
-                    1
-                } else {
-                    2
-                };
-                focused_block(title, app.dashboard_selected == Some(index)).title_bottom(
-                    Line::styled(" ←→ choose · Enter open ", Style::default().fg(MUTED)),
-                )
-            }),
+            .block(dashboard_block(app, title, &[card])),
         area,
     );
 }
@@ -3022,10 +3118,7 @@ fn inspector_lines(app: &App) -> Vec<Line<'static>> {
     if app.inspector_raw || matches!(app.view, View::Events | View::Rbac) {
         return json_lines(&serde_json::to_string_pretty(&resource.raw).expect("JSON value"));
     }
-    let healthy = matches!(
-        resource.status.as_str(),
-        "Ready" | "Running" | "Succeeded" | "Available" | "Active"
-    );
+    let healthy = resource.healthy();
     let mut lines = vec![
         Line::styled(
             crate::model::clean(&resource.name),
@@ -3854,6 +3947,55 @@ mod tests {
             "i components · F3 snapshot",
         ] {
             assert!(small.contains(text), "80x24 missing {text:?}\n{small}");
+        }
+    }
+
+    #[test]
+    fn overview_highlights_the_selected_card_in_every_layout() {
+        let mut app = App::new(None, true, None);
+        app.start(Some("demo-europe".into()));
+        // Detailed row, one-line strip and compact list, with each layout's labels.
+        for (width, height, labels) in [
+            (
+                140,
+                70,
+                [
+                    "StatefulSets",
+                    "DaemonSets",
+                    "ReplicaSets",
+                    "Jobs",
+                    "PVCs",
+                    "PVs",
+                ],
+            ),
+            (140, 36, ["STS", "DS", "RS", "Jobs", "PVC", "PV"]),
+            (
+                80,
+                24,
+                [
+                    "StatefulSets",
+                    "DaemonSets",
+                    "ReplicaSets",
+                    "Jobs",
+                    "PVCs",
+                    "PVs",
+                ],
+            ),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (index, label) in labels.into_iter().enumerate() {
+                app.dashboard_selected = Some(index + 3);
+                terminal.draw(|frame| draw(frame, &app)).unwrap();
+                let highlighted = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .filter(|cell| cell.modifier.contains(Modifier::REVERSED))
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                assert_eq!(highlighted, label, "{width}x{height}");
+            }
         }
     }
 

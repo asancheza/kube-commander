@@ -64,6 +64,20 @@ pub struct Resource {
 }
 
 impl Resource {
+    /// Whether the status needs no attention. Mirrored by `healthy` in app.js.
+    pub fn healthy(&self) -> bool {
+        match self.status.as_str() {
+            "Ready" | "Running" | "Succeeded" | "Available" | "Active" | "Synced / Healthy"
+            | "UpToDate" | "Normal" | "Granted" => true,
+            // Expected resting states, but only for the built-in types behind
+            // the Overview's controller and storage cards.
+            "Idle" | "Suspended" | "Bound" | "Released" => {
+                crate::metrics::inventory_state(&self.raw).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub fn identity(&self) -> String {
         match &self.namespace {
             Some(namespace) => format!("{namespace}/{}", self.name),
